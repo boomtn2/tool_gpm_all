@@ -1,0 +1,6 @@
+{
+  "python.defaultInterpreterPath": "${workspaceFolder}/.venv",
+  "terminal.integrated.env.windows": {
+    "PYTHONUTF8": "1"
+  }
+}

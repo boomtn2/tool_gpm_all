@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gpm-reel"
+version = "1.0.0"
+description = "Đăng Reel và bình luận Facebook qua profile GPMLogin (Playwright/CDP): chạy nhiều profile, hẹn giờ, nhập Excel, chạy tiếp sau sự cố."
+readme = "docs/THU_VIEN_GPM.md"
+requires-python = ">=3.10"
+dependencies = ["playwright>=1.40"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Operating System :: Microsoft :: Windows",
+    "Natural Language :: Vietnamese",
+]
+
+[project.optional-dependencies]
+excel = ["openpyxl>=3.1"]
+
+[project.scripts]
+gpm-cli = "gpm.cli:main"
+
+[tool.setuptools]
+packages = ["gpm"]

@@ -1,0 +1,445 @@
+"""Hỗ trợ đăng ký Shopee Malaysia trên profile GPM.
+
+Có 2 luồng vào trang đăng ký:
+- direct_signup: vào thẳng link đăng ký (mặc định SIGNUP_URL, đổi được), gặp trang xác minh thì chờ người dùng giải.
+- goto_signup (qua Google):
+  1. google_search    : mở google.com, gõ từ khoá, Enter. Gặp captcha Google thì chờ người dùng giải.
+  2. open_shopee_result: bấm kết quả có link https://<tên miền của link đăng ký>/ (mặc định shopee.com.my)
+  3. click_signup      : trên Shopee bấm "Sign Up" để ra trang đăng ký.
+Sau đó điền số điện thoại / mã OTP. Mọi captcha do người dùng tự giải trong trình duyệt.
+"""
+
+import re
+import time
+from urllib.parse import urlparse
+
+from gpm.browser import _cdp_url, _playwright_api
+from gpm.client import GPMClient, GPMError
+from gpm.gpm_profile import open_profile, place_window
+
+SIGNUP_PATH = "/buyer/signup"
+SIGNUP_URL = "https://shopee.com.my/buyer/signup?next=https%3A%2F%2Fshopee.com.my%2F"
+GOOGLE_URL = "https://www.google.com/"
+DEFAULT_QUERY = "shopee"
+SEARCH_BOX = "textarea[name='q'], input[name='q']"
+DEFAULT_SITE = "shopee.com.my"
+SIGNUP_LINK = "a[href*='/buyer/signup']"
+CAPTCHA_WAIT = 600          # tối đa 10 phút chờ người dùng giải captcha
+PHONE_INPUT = "input[name='phone']"
+NEXT_BUTTON = "button[aria-label='Sign up with your phone number']"
+# Các kiểu ô nhập OTP thường gặp; chọn ô hiển thị đầu tiên khớp.
+OTP_INPUTS = (
+    "input[autocomplete='one-time-code']",
+    "input[name='otp']",
+    "input[name='code']",
+    "input[aria-label*='OTP' i]",
+    "input[aria-label*='verification' i]",
+    "input[placeholder*='code' i]",
+    "input[placeholder*='OTP' i]",
+    "input[maxlength='6']",
+    "input[maxlength='1']",
+)
+
+
+def create_profile(name, group_id=None, raw_proxy=""):
+    """Tạo profile GPM mới, trả về id."""
+    return GPMClient().create_profile(name, group_id=group_id, raw_proxy=raw_proxy)["id"]
+
+
+def open_browser(profile_id, slot=None, total=None):
+    """Mở profile, xếp cửa sổ vào ô slot của lưới total ô (nếu có). Không điều hướng. Trả cổng CDP."""
+    port = open_profile(profile_id)
+    if slot is not None and total:
+        try:
+            place_window(port, slot, total)
+        except GPMError:
+            pass
+    return port
+
+
+def _noop(_state):
+    pass
+
+
+def _google_captcha(page):
+    """Trang chặn của Google (/sorry/) hoặc khung reCAPTCHA đang HIỂN THỊ mà chưa có kết quả tìm kiếm.
+    (Trang kết quả bình thường đôi khi có iframe reCAPTCHA ẩn, không tính.)"""
+    if "/sorry/" in page.url:
+        return True
+    try:
+        if page.locator("#rso, #search").count():
+            return False
+        return any(f.is_visible() for f in
+                   page.locator("iframe[src*='recaptcha'], #captcha-form, form#challenge-form").all())
+    except Exception:
+        return False
+
+
+def _wait_captcha(page, is_blocked, notify, what, timeout=CAPTCHA_WAIT):
+    """Nếu đang bị captcha thì báo và chờ người dùng tự giải xong. Trả True nếu đã phải chờ."""
+    if not is_blocked(page):
+        return False
+    notify(f"🧩 Captcha {what}: hãy tự giải trong cửa sổ")
+    page.bring_to_front()
+    deadline = time.monotonic() + timeout
+    while is_blocked(page):
+        if time.monotonic() > deadline:
+            raise GPMError(f"Quá {timeout // 60} phút chưa giải captcha {what}.")
+        time.sleep(1)
+    notify(f"✔ Đã qua captcha {what}")
+    time.sleep(1)
+    return True
+
+
+def _accept_google_consent(page):
+    for label in ("Accept all", "I agree", "Chấp nhận tất cả", "Tôi đồng ý", "Terima semua"):
+        button = page.get_by_role("button", name=label)
+        try:
+            if button.count() and button.first.is_visible():
+                button.first.click()
+                time.sleep(1)
+                return
+        except Exception:
+            return
+
+
+def google_search(port, query=DEFAULT_QUERY, notify=_noop):
+    """Bước 1: mở Google, gõ từ khoá và tìm. Gặp captcha thì chờ người dùng giải."""
+    api = _playwright_api()
+    try:
+        with _session(port, prefer="google") as page:
+            notify("🔎 Đang mở Google…")
+            if "google." not in page.url:
+                page.goto(GOOGLE_URL, wait_until="domcontentloaded", timeout=60_000)
+            _wait_captcha(page, _google_captcha, notify, "Google")
+            _accept_google_consent(page)
+            box = page.locator(SEARCH_BOX).first
+            box.wait_for(state="visible", timeout=30_000)
+            box.click()
+            box.fill("")
+            box.type(query, delay=110)
+            time.sleep(0.4)
+            box.press("Enter")
+            notify("🔎 Đang chờ kết quả tìm kiếm…")
+            deadline = time.monotonic() + CAPTCHA_WAIT
+            while time.monotonic() < deadline:
+                if _wait_captcha(page, _google_captcha, notify, "Google"):
+                    continue
+                if page.locator("#search, #rso").count():
+                    notify("✔ Đã có kết quả Google")
+                    return True
+                time.sleep(1)
+    except api.Error as error:
+        raise GPMError(f"Lỗi khi tìm Google: {error}") from error
+    raise GPMError("Không thấy trang kết quả Google.")
+
+
+_MARK_SHOPEE_RESULT_JS = """(pattern) => {
+    const re = new RegExp(pattern, 'i');
+    document.querySelectorAll('[data-shopee-pick]').forEach(a => a.removeAttribute('data-shopee-pick'));
+    const anchors = [...document.querySelectorAll('#rso a, #search a')].filter(a => a.querySelector('h3'));
+    for (const a of anchors) {
+        if (a.closest('#tads, #bottomads')) continue;          // bỏ quảng cáo
+        const box = a.closest('.MjjYud, .g, [data-hveid]');
+        const cite = a.querySelector('cite') || (box && box.querySelector('cite'));
+        const shown = (cite ? cite.textContent : '').split(' ')[0].trim();
+        const real = a.getAttribute('data-href') || a.href || '';
+        if (re.test(shown) || re.test(real)) {
+            a.setAttribute('data-shopee-pick', '1');
+            return shown || real;
+        }
+    }
+    return null;
+}"""
+
+
+def _host(url):
+    try:
+        return (urlparse(url).hostname or "").lower()
+    except ValueError:
+        return ""
+
+
+def _is_shopee(url):
+    host = _host(url)
+    return host.startswith("shopee.") or ".shopee." in host
+
+
+def normalize_url(text):
+    """Chuẩn hoá link người dùng nhập: thêm https:// nếu thiếu. Sai thì ném ValueError."""
+    url = (text or "").strip()
+    if not url:
+        return SIGNUP_URL
+    if "://" not in url:
+        url = "https://" + url
+    if urlparse(url).scheme not in {"http", "https"} or not _host(url):
+        raise ValueError(f"Link không hợp lệ: {text}")
+    return url
+
+
+def site_of(url):
+    """Tên miền Shopee của link, vd https://s.shopee.com.my/abc -> shopee.com.my (dùng để chọn kết quả Google)."""
+    host = _host(url)
+    if "shopee." in host:
+        return host[host.index("shopee."):]
+    return host[4:] if host.startswith("www.") else host or DEFAULT_SITE
+
+
+def _site_pattern(site):
+    return rf"^https?://([a-z0-9-]+\.)?{re.escape(site)}(/|$)"
+
+
+def _shopee_pages(page):
+    return [p for p in page.context.pages if _is_shopee(p.url)]
+
+
+def open_shopee_result(port, notify=_noop, timeout=60, site=DEFAULT_SITE):
+    """Bước 2: trên trang kết quả Google, bấm kết quả trỏ tới https://<site>/ (mặc định shopee.com.my)."""
+    api = _playwright_api()
+    try:
+        with _session(port, prefer="google") as page:
+            if "google." not in page.url:
+                raise GPMError("Tab hiện tại không phải trang kết quả Google, chạy bước 'Tìm Google' trước.")
+            _wait_captcha(page, _google_captcha, notify, "Google")
+            # Google bọc link kết quả thành /goto?url=… nên nhận diện theo URL hiển thị (cite) của kết quả.
+            found = page.evaluate(_MARK_SHOPEE_RESULT_JS, _site_pattern(site))
+            if not found:
+                raise GPMError(f"Không thấy kết quả https://{site}/ trên trang Google. "
+                               "Thử đổi từ khoá (vd 'shopee malaysia') rồi tìm lại.")
+            target = page.locator("a[data-shopee-pick='1']").first
+            notify("🛒 Đang mở Shopee từ kết quả Google…")
+            target.scroll_into_view_if_needed()
+            time.sleep(0.5)
+            target.click()
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                pages = _shopee_pages(page)
+                if pages:
+                    shop = pages[-1]
+                    shop.bring_to_front()
+                    shop.wait_for_load_state("domcontentloaded", timeout=60_000)
+                    _choose_english(shop, timeout=5)
+                    notify("🛒 Đã vào Shopee")
+                    return True
+                time.sleep(0.5)
+    except api.Error as error:
+        raise GPMError(f"Lỗi khi mở kết quả Shopee: {error}") from error
+    raise GPMError(f"Đã bấm kết quả nhưng chưa vào được {site}.")
+
+
+def _shopee_verify(page):
+    """Trang xác minh chống bot của Shopee (đường dẫn /verify/...). Có nút Sign Up hiển thị thì không phải."""
+    from urllib.parse import urlparse
+    if not urlparse(page.url).path.startswith("/verify"):
+        return False
+    try:
+        return not any(l.is_visible() for l in page.locator(SIGNUP_LINK).all())
+    except Exception:
+        return True
+
+
+def _close_shopee_popups(page):
+    _choose_english(page, timeout=0.5)
+    for selector in (".shopee-popup__close-btn", "div.home-popup__close-area", "[aria-label='Close']"):
+        try:
+            close = page.locator(selector).first
+            if close.count() and close.is_visible():
+                close.click()
+                time.sleep(0.5)
+        except Exception:
+            pass
+
+
+def click_signup(port, notify=_noop, timeout=CAPTCHA_WAIT):
+    """Bước 3: trên Shopee bấm 'Sign Up' để ra trang đăng ký. Gặp trang xác minh thì chờ người dùng."""
+    api = _playwright_api()
+    try:
+        with _session(port, prefer="shopee") as page:
+            if not _is_shopee(page.url):
+                raise GPMError("Chưa ở Shopee, chạy bước 'Vào Shopee' hoặc 'Vào thẳng link' trước.")
+            if SIGNUP_PATH in page.url:
+                notify("✅ Trang đăng ký: sẵn sàng điền số")
+                return True
+            notify("👆 Đang tìm nút Sign Up…")
+            deadline = time.monotonic() + timeout
+            clicked = False
+            while time.monotonic() < deadline:
+                if SIGNUP_PATH in page.url:
+                    _choose_english(page, timeout=3)
+                    notify("✅ Trang đăng ký: sẵn sàng điền số")
+                    return True
+                if _wait_captcha(page, _shopee_verify, notify, "Shopee"):
+                    continue
+                _close_shopee_popups(page)
+                if not clicked:
+                    link = page.locator(SIGNUP_LINK)
+                    visible = [l for l in link.all() if l.is_visible()]
+                    if visible:
+                        visible[0].click()
+                        clicked = True
+                        time.sleep(2)
+                        continue
+                time.sleep(1)
+                if clicked and SIGNUP_PATH not in page.url:
+                    clicked = False     # bấm chưa ăn (popup che…), thử lại
+    except api.Error as error:
+        raise GPMError(f"Lỗi khi bấm Sign Up: {error}") from error
+    raise GPMError("Không vào được trang đăng ký (không thấy nút Sign Up).")
+
+
+def goto_signup(port, query=DEFAULT_QUERY, notify=_noop, site=DEFAULT_SITE):
+    """Chạy đủ 3 bước: Google → kết quả https://<site>/ → Sign Up."""
+    google_search(port, query, notify)
+    open_shopee_result(port, notify, site=site)
+    return click_signup(port, notify)
+
+
+def direct_signup(port, notify=_noop, url=SIGNUP_URL):
+    """Luồng vào thẳng: mở link (mặc định trang đăng ký Shopee MY, có thể là link rút gọn chuyển hướng về Shopee).
+    Bị chuyển về trang chủ/đăng nhập thì bấm Sign Up."""
+    url = normalize_url(url)
+    api = _playwright_api()
+    try:
+        with _session(port, prefer="shopee") as page:
+            notify("⇢ Đang vào thẳng link…")
+            page.goto(url, wait_until="domcontentloaded", timeout=60_000)
+            deadline = time.monotonic() + 20          # chờ link rút gọn / chuyển hướng về Shopee
+            while not _is_shopee(page.url) and time.monotonic() < deadline:
+                time.sleep(0.5)
+            if not _is_shopee(page.url):
+                raise GPMError(f"Link không dẫn về Shopee (đang ở {page.url[:80]}).")
+    except api.Error as error:
+        raise GPMError(f"Lỗi khi mở link: {error}") from error
+    return click_signup(port, notify)
+
+
+FLOWS = {"google": "Qua Google", "direct": "Vào thẳng link"}
+
+
+def run_flow(port, flow="google", query=DEFAULT_QUERY, notify=_noop, url=SIGNUP_URL):
+    """Vào trang đăng ký theo luồng đã chọn: 'google' (tìm kết quả cùng tên miền với url) hoặc 'direct' (mở url)."""
+    if flow == "direct":
+        return direct_signup(port, notify, url)
+    return goto_signup(port, query, notify, site=site_of(normalize_url(url)))
+
+
+def on_signup_page(port):
+    with _session(port, prefer="shopee") as page:
+        return SIGNUP_PATH in page.url
+
+
+def arrange(ports):
+    """Xếp lại các cửa sổ (theo thứ tự ports) thành lưới phủ màn hình chính."""
+    for slot, port in enumerate(ports):
+        place_window(port, slot, len(ports))
+
+
+def close_profile(profile_id):
+    try:
+        GPMClient().stop_profile(profile_id)
+    except GPMError:
+        pass
+
+
+def delete_profile(profile_id):
+    """Đóng rồi xoá profile."""
+    close_profile(profile_id)
+    time.sleep(1.5)
+    GPMClient().delete_profile(profile_id)
+
+
+class _session:
+    """Kết nối CDP tới profile, trả về tab Shopee (hoặc tab đầu tiên)."""
+
+    def __init__(self, port, prefer="shopee"):
+        self.port = port
+        self.prefer = prefer
+
+    def __enter__(self):
+        self.api = _playwright_api()
+        self.pw = self.api.sync_playwright().start()
+        try:
+            browser = self.pw.chromium.connect_over_cdp(_cdp_url(self.port), timeout=15_000)
+            pages = [p for c in browser.contexts for p in c.pages if not p.url.startswith("devtools:")]
+            if self.prefer == "shopee":
+                preferred = [p for p in pages if _is_shopee(p.url)]
+            elif self.prefer == "google":
+                preferred = [p for p in pages if "google." in _host(p.url)]
+            else:
+                preferred = []
+            if preferred:
+                page = preferred[-1]
+            elif pages:
+                page = pages[0]
+            else:
+                page = browser.contexts[0].new_page()
+            page.bring_to_front()
+            return page
+        except Exception:
+            self.pw.stop()
+            raise
+
+    def __exit__(self, *exc):
+        self.pw.stop()
+
+
+def _choose_english(page, timeout=8):
+    """Đóng popup chọn ngôn ngữ nếu có."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        button = page.locator("button.shopee-button-outline", has_text="English")
+        if button.count() and button.first.is_visible():
+            button.first.click()
+            return True
+        time.sleep(0.5)
+    return False
+
+
+def fill_phone(port, phone_local, click_next=False, timeout=30):
+    """Điền số (không có mã 60) vào form đăng ký. Mặc định không bấm NEXT: người dùng tự bấm và giải captcha."""
+    api = _playwright_api()
+    try:
+        with _session(port) as page:
+            if SIGNUP_PATH not in page.url:
+                raise GPMError("Chưa ở trang đăng ký Shopee. Chạy các bước Google → Shopee → Sign Up trước.")
+            _choose_english(page, timeout=3)
+            box = page.locator(PHONE_INPUT).first
+            box.wait_for(state="visible", timeout=timeout * 1000)
+            box.click()
+            box.fill("")
+            box.type(phone_local, delay=90)
+            if click_next:
+                button = page.locator(NEXT_BUTTON).first
+                deadline = time.monotonic() + 10
+                while button.is_disabled() and time.monotonic() < deadline:
+                    time.sleep(0.3)
+                if button.is_disabled():
+                    raise GPMError("Nút NEXT vẫn bị khoá sau khi điền số, kiểm tra lại số điện thoại.")
+                button.click()
+    except api.TimeoutError as error:
+        raise GPMError("Không thấy ô nhập số điện thoại trên trang đăng ký Shopee.") from error
+    except api.Error as error:
+        raise GPMError(f"Lỗi khi điền số: {error}") from error
+
+
+def fill_otp(port, code, timeout=60):
+    """Đợi ô nhập OTP xuất hiện (sau khi người dùng giải captcha) rồi điền mã."""
+    api = _playwright_api()
+    deadline = time.monotonic() + timeout
+    try:
+        with _session(port) as page:
+            while time.monotonic() < deadline:
+                for selector in OTP_INPUTS:
+                    boxes = [b for b in page.locator(selector).all() if b.is_visible() and b.is_enabled()]
+                    if not boxes:
+                        continue
+                    boxes[0].click()
+                    if len(boxes) == 1:
+                        boxes[0].fill("")
+                    # Ô OTP tách từng ký tự sẽ tự nhảy ô khi gõ.
+                    page.keyboard.type(code, delay=120)
+                    return True
+                time.sleep(1)
+    except api.Error as error:
+        raise GPMError(f"Lỗi khi điền mã OTP: {error}") from error
+    raise GPMError("Chưa thấy ô nhập OTP. Hãy giải captcha / chọn gửi qua SMS rồi bấm 'Điền mã'.")

@@ -1,0 +1,1542 @@
+"""Màn hình thuê số nhận OTP Shopee qua 5totp.com hoặc 2ndLine (chọn nguồn sim trên giao diện).
+
+- Xem số dư, giá và các mức giá; chọn giá tối đa và số lượng rồi thuê.
+- Bảng đơn tự hỏi mã OTP vài giây một lần, có mã thì hiện ngay.
+- Chuột phải hoặc các nút bên dưới để copy số/mã, hủy (hoàn tiền), hoàn tất, xin mã mới.
+
+Chạy riêng: python ui_otp.py   (hoặc bấm nút trong ui.py)
+"""
+
+import json
+import os
+import queue
+import sys
+import threading
+import time
+import traceback
+from datetime import datetime, timedelta, timezone
+import tkinter as tk
+from tkinter import messagebox, ttk
+from tkinter.scrolledtext import ScrolledText
+
+from otp_5totp import KEY_FILE, MALAYSIA, SHOPEE, FiveTotpClient, FiveTotpError
+from otp_2ndline import KEY_FILE as SECONDLINE_KEY_FILE, SERVERS as SECONDLINE_SERVERS, SecondLineClient, \
+    SecondLineError
+
+# Các nguồn thuê sim: cùng giao diện client (balance, countries, price, rent, status, cancel...).
+PROVIDERS = {
+    "5totp": {"label": "5totp", "cls": FiveTotpClient, "key_file": KEY_FILE, "env": "FIVETOTP_API_KEY",
+              "host": "5totp.com", "test_url": "https://5totp.com/stubs/handler_api.php"},
+    "2ndline": {"label": "2ndLine", "cls": SecondLineClient, "key_file": SECONDLINE_KEY_FILE,
+                "env": "SECONDLINE_API_KEY", "host": "2ndline.site",
+                "test_url": "https://2ndline.site/api/v1/account"},
+}
+import netmode
+from gpm.client import GPMClient, GPMError
+from gpm.gpm_profile import place_window, running_profile_ports
+import shopee_signup
+
+# Các hàm gpm in thông báo tiếng Việt bằng print(); console Windows mặc định (cp1252) không in được
+# nên print() ném UnicodeEncodeError giữa chừng. Chuyển sang UTF-8, ký tự lỗi thì thay thế.
+for _stream in {sys.stdout, sys.stderr, sys.__stdout__, sys.__stderr__}:
+    if _stream is not None and hasattr(_stream, "reconfigure"):
+        try:
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+        except (ValueError, OSError):
+            pass
+
+SETTINGS_FILE = KEY_FILE.with_name("shopee_tool_settings.json")   # cạnh key: quốc gia, link, luồng…
+
+
+def load_settings():
+    try:
+        return json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def save_settings(data):
+    try:
+        SETTINGS_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    except OSError:
+        pass
+
+
+POLL_SECONDS = 5
+ORDER_MINUTES = 20          # hạn mỗi đơn
+CANCEL_WAIT_SECONDS = 180   # nguồn sim chặn hủy ~2 phút đầu (5totp), tự thử lại trong chừng này
+
+STATUS_TEXT = {
+    "waiting": "⏳ Chờ mã",
+    "ok": "✅ Có mã",
+    "retry": "🔁 Chờ mã mới",
+    "cancelling": "… Đang hủy",
+    "cancel": "✖ Đã hủy",
+    "finished": "✔ Hoàn tất",
+    "expired": "⌛ Hết hạn",
+}
+CLOSED = {"cancel", "finished", "expired"}
+
+
+def parse_utc(text):
+    try:
+        return datetime.strptime(text, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+    except (TypeError, ValueError):
+        return None
+
+
+class OtpWindow(tk.Toplevel):
+    def __init__(self, master, standalone=False):
+        super().__init__(master)
+        self.settings = load_settings()
+        self.country = int(self.settings.get("country", MALAYSIA))
+        self.country_name = self.settings.get("country_name", "Malaysia")
+        self.country_list = []          # [{id, name, phone_code, cost, count}]
+        self.phone_codes = {}           # id quốc gia -> mã quay số
+        self.provider = self.settings.get("provider") if self.settings.get("provider") in PROVIDERS else "5totp"
+        self.server = self.settings.get("server") or "server1"     # server của 2ndLine
+        self.clients = {}           # provider -> client đã kết nối
+        self.keys = {}              # provider -> key đang nhập
+        mode = self.settings.get("net_mode")
+        netmode.install(mode if mode in netmode.MODES else "auto")
+        self._proxy_startup_error = None
+        try:
+            netmode.set_proxy(self.settings.get("api_proxy_kind") or "system",
+                              self.settings.get("api_proxy", ""), self.settings.get("api_proxy_type") or "HTTP")
+        except ValueError as error:
+            netmode.set_proxy("system")
+            self._proxy_startup_error = f"Proxy cho API đã lưu không dùng được ({error}), tạm theo Windows."
+        self._update_title()
+        self.geometry("1040x900")
+        self.minsize(820, 520)
+        self.standalone = standalone
+
+        self.orders = {}            # id -> dict
+        self.events = queue.Queue()
+        self.closed = False
+
+        self._build()
+        if self._proxy_startup_error:
+            self.log(self._proxy_startup_error, "error")
+        elif netmode.proxy_label() and self.api_proxy_kind_var.get() != "system":
+            self.log(f"Proxy cho API thuê số: {netmode.proxy_label()}.")
+        self.protocol("WM_DELETE_WINDOW", self.on_close)
+        self.after(100, self._drain_events)
+        self.after(1000, self._tick)
+
+        # Kết nối mọi nguồn đã có key (để theo dõi tiếp đơn của cả hai), nguồn đang chọn lên trước.
+        for name in sorted(PROVIDERS, key=lambda n: n != self.provider):
+            key = self._stored_key(name)
+            self.keys[name] = key
+            if key:
+                self.on_connect(name)
+        self.key_var.set(self.keys.get(self.provider, ""))
+        threading.Thread(target=self._poll_loop, daemon=True).start()
+        self.run_bg(lambda: GPMClient().list_groups(), self._show_groups, "Tải nhóm GPM")
+
+    # ------------------------------------------------------------------ UI
+    def _build(self):
+        pad = {"padx": 8, "pady": 4}
+
+        f1 = ttk.LabelFrame(self, text="Nguồn sim")
+        f1.pack(fill=tk.X, **pad)
+        ttk.Label(f1, text="Nguồn:").pack(side=tk.LEFT, padx=(6, 4), pady=6)
+        self.provider_var = tk.StringVar(value=PROVIDERS[self.provider]["label"])
+        self.provider_box = ttk.Combobox(f1, textvariable=self.provider_var, state="readonly", width=10,
+                                         values=[v["label"] for v in PROVIDERS.values()])
+        self.provider_box.pack(side=tk.LEFT, padx=(0, 10))
+        self.provider_box.bind("<<ComboboxSelected>>", lambda e: self.on_provider())
+        ttk.Label(f1, text="Server:").pack(side=tk.LEFT)
+        self.server_var = tk.StringVar(value=self.server)
+        self.server_box = ttk.Combobox(f1, textvariable=self.server_var, width=9, values=SECONDLINE_SERVERS)
+        self.server_box.pack(side=tk.LEFT, padx=(4, 10))
+        self.server_box.bind("<<ComboboxSelected>>", lambda e: self.on_server())
+        self.server_box.bind("<Return>", lambda e: self.on_server())
+        self._sync_server_box()
+        ttk.Label(f1, text="API key:").pack(side=tk.LEFT, padx=(0, 4))
+        self.key_var = tk.StringVar()
+        self.key_entry = ttk.Entry(f1, textvariable=self.key_var, width=46, show="•")
+        self.key_entry.pack(side=tk.LEFT)
+        self.show_key = tk.BooleanVar(value=False)
+        ttk.Checkbutton(f1, text="Hiện", variable=self.show_key,
+                        command=lambda: self.key_entry.configure(show="" if self.show_key.get() else "•")
+                        ).pack(side=tk.LEFT, padx=4)
+        ttk.Button(f1, text="Kết nối", command=self.on_connect).pack(side=tk.LEFT, padx=2)
+        ttk.Button(f1, text="Lưu key", command=self.on_save_key).pack(side=tk.LEFT, padx=2)
+        self.balance_var = tk.StringVar(value="Số dư: —")
+        ttk.Label(f1, textvariable=self.balance_var, font=("Segoe UI", 10, "bold")).pack(side=tk.RIGHT, padx=8)
+
+        fnet_box = ttk.LabelFrame(self, text="Kết nối mạng tới API thuê số")
+        fnet_box.pack(fill=tk.X, **pad)
+        fnet = ttk.Frame(fnet_box)
+        fnet.pack(fill=tk.X)
+        prow = ttk.Frame(fnet_box)
+        prow.pack(fill=tk.X, pady=(0, 4))
+        ttk.Label(prow, text="Proxy cho API:").pack(side=tk.LEFT, padx=(6, 4))
+        self.api_proxy_kind_var = tk.StringVar(value=self.settings.get("api_proxy_kind", "system")
+                                               if self.settings.get("api_proxy_kind") in netmode.PROXY_KINDS
+                                               else "system")
+        for value, text in netmode.PROXY_KINDS.items():
+            ttk.Radiobutton(prow, text=text, value=value, variable=self.api_proxy_kind_var,
+                            command=self._sync_api_proxy_widgets).pack(side=tk.LEFT, padx=(0, 6))
+        self.api_proxy_type_var = tk.StringVar(value=self.settings.get("api_proxy_type") or "HTTP")
+        self.api_proxy_type_box = ttk.Combobox(prow, textvariable=self.api_proxy_type_var, state="readonly",
+                                               width=8, values=netmode.PROXY_TYPES)
+        self.api_proxy_type_box.pack(side=tk.LEFT, padx=(4, 4))
+        self.api_proxy_var = tk.StringVar(value=self.settings.get("api_proxy", ""))
+        self.api_proxy_entry = ttk.Entry(prow, textvariable=self.api_proxy_var, width=42)
+        self.api_proxy_entry.pack(side=tk.LEFT, padx=(0, 4))
+        self.api_proxy_entry.bind("<Return>", lambda e: self.on_api_proxy())
+        ttk.Button(prow, text="✔ Áp dụng proxy", command=self.on_api_proxy).pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Label(prow, text="host:port hoặc host:port:user:pass", foreground="#777").pack(side=tk.LEFT)
+        self._sync_api_proxy_widgets(apply=False)
+        ttk.Label(fnet, text="Gọi API qua:").pack(side=tk.LEFT, padx=(6, 4), pady=4)
+        self.net_mode_var = tk.StringVar(value=netmode.get_mode())
+        for value, text in netmode.MODES.items():
+            ttk.Radiobutton(fnet, text=text, value=value, variable=self.net_mode_var,
+                            command=self.on_net_mode).pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(fnet, text="🔌 Kiểm tra kết nối", command=self.on_net_check).pack(side=tk.LEFT, padx=(6, 8))
+        self.net_status_var = tk.StringVar(value="⚪ Chưa kết nối")
+        self.net_status = tk.Label(fnet, textvariable=self.net_status_var, anchor="w", fg="#666",
+                                   font=("Segoe UI", 9, "bold"))
+        self.net_status.pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        f2 = ttk.LabelFrame(self, text="Thuê số Shopee")
+        f2.pack(fill=tk.X, **pad)
+        crow = ttk.Frame(f2)
+        crow.grid(row=0, column=0, columnspan=6, sticky="w", padx=6, pady=(6, 2))
+        ttk.Label(crow, text="Quốc gia:").pack(side=tk.LEFT)
+        self.country_var = tk.StringVar(value=self.country_name)
+        self.country_box = ttk.Combobox(crow, textvariable=self.country_var, width=46, state="readonly")
+        self.country_box.pack(side=tk.LEFT, padx=(4, 12))
+        self.country_box.bind("<<ComboboxSelected>>", lambda e: self.on_country())
+        self.price_var = tk.StringVar(value="Giá: —")
+        ttk.Label(crow, textvariable=self.price_var).pack(side=tk.LEFT)
+        prow = ttk.Frame(f2)
+        prow.grid(row=1, column=0, columnspan=6, sticky="w", padx=6, pady=6)
+        self.tiers = []                 # [(giá str, số lượng)] từ getPricesV2
+        ttk.Label(prow, text="Giá min (USD):").pack(side=tk.LEFT)
+        self.min_price_var = tk.StringVar()
+        self.min_price_box = ttk.Combobox(prow, textvariable=self.min_price_var, width=20)
+        self.min_price_box.pack(side=tk.LEFT, padx=(4, 12))
+        ttk.Label(prow, text="Giá max (USD):").pack(side=tk.LEFT)
+        self.max_price_var = tk.StringVar()
+        self.max_price_box = ttk.Combobox(prow, textvariable=self.max_price_var, width=20)
+        self.max_price_box.pack(side=tk.LEFT, padx=(4, 0))
+        ttk.Button(prow, text="✕", width=3, command=lambda: (self.min_price_var.set(""), self.max_price_var.set(""))
+                   ).pack(side=tk.LEFT, padx=(4, 16))
+        ttk.Label(prow, text="Số lượng:").pack(side=tk.LEFT)
+        self.qty_var = tk.IntVar(value=1)
+        ttk.Spinbox(prow, from_=1, to=20, textvariable=self.qty_var, width=5).pack(side=tk.LEFT, padx=(4, 0))
+        self.rent_btn = ttk.Button(prow, text="📱 Thuê số", command=self.on_rent)
+        self.rent_btn.pack(side=tk.LEFT, padx=(16, 4))
+        ttk.Button(prow, text="↻ Làm mới", command=self.on_refresh).pack(side=tk.LEFT, padx=4)
+        self.range_var = tk.StringVar(value="Để trống min/max = không giới hạn (max trống: lấy mức rẻ nhất có thể). "
+                                            "Áp dụng cho cả nút Thuê số và Điền số.")
+        ttk.Label(f2, textvariable=self.range_var, foreground="#666").grid(
+            row=2, column=0, columnspan=6, sticky="w", padx=6, pady=(0, 6))
+        for var in (self.min_price_var, self.max_price_var):
+            var.trace_add("write", lambda *_: self._update_range_info())
+
+        fg = ttk.LabelFrame(self, text="Đăng ký Shopee trên profile GPM  (captcha bạn tự giải trong trình duyệt)")
+        fg.pack(fill=tk.X, **pad)
+        top = ttk.Frame(fg)
+        top.pack(fill=tk.X, padx=6, pady=(4, 2))
+        ttk.Label(top, text="Nhóm:").pack(side=tk.LEFT)
+        self.group_var = tk.StringVar()
+        self.group_box = ttk.Combobox(top, textvariable=self.group_var, width=18, state="readonly")
+        self.group_box.pack(side=tk.LEFT, padx=(4, 10))
+        ttk.Label(top, text="Tên đầu:").pack(side=tk.LEFT)
+        self.pname_var = tk.StringVar(value="shopee_my")
+        ttk.Entry(top, textvariable=self.pname_var, width=14).pack(side=tk.LEFT, padx=(4, 10))
+        ttk.Label(top, text="Số profile:").pack(side=tk.LEFT)
+        self.pcount_var = tk.IntVar(value=4)
+        ttk.Spinbox(top, from_=1, to=12, textvariable=self.pcount_var, width=4,
+                    command=self._update_proxy_info).pack(side=tk.LEFT, padx=(4, 10))
+        ttk.Label(top, text="Proxy:").pack(side=tk.LEFT)
+        self.proxy_mode_var = tk.StringVar(value=self.settings.get("proxy_mode", "shared"))
+        ttk.Radiobutton(top, text="Dùng chung", value="shared", variable=self.proxy_mode_var,
+                        command=self._sync_proxy_mode).pack(side=tk.LEFT, padx=(4, 0))
+        ttk.Radiobutton(top, text="Riêng từng profile", value="each", variable=self.proxy_mode_var,
+                        command=self._sync_proxy_mode).pack(side=tk.LEFT, padx=(4, 6))
+        self.proxy_var = tk.StringVar(value=self.settings.get("proxy", ""))
+        self.proxy_entry = ttk.Entry(top, textvariable=self.proxy_var, width=26)
+        self.proxy_entry.pack(side=tk.LEFT, padx=(0, 10))
+        self.create_btn = ttk.Button(top, text="🆕 Tạo & mở profile", command=self.on_create_profiles)
+        self.create_btn.pack(side=tk.LEFT)
+
+        # Proxy riêng: mỗi dòng một proxy, dòng 1 cho profile 1, dòng 2 cho profile 2...
+        self.proxy_frame = ttk.Frame(fg)
+        self.proxy_info_var = tk.StringVar()
+        ttk.Label(self.proxy_frame, textvariable=self.proxy_info_var, foreground="#555").pack(anchor="w")
+        box = ttk.Frame(self.proxy_frame)
+        box.pack(fill=tk.X)
+        self.proxy_text = tk.Text(box, height=6, width=60, font=("Consolas", 9), wrap="none")
+        proxy_sb = ttk.Scrollbar(box, orient=tk.VERTICAL, command=self.proxy_text.yview)
+        self.proxy_text.configure(yscrollcommand=proxy_sb.set)
+        self.proxy_text.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        proxy_sb.pack(side=tk.LEFT, fill=tk.Y)
+        self.proxy_text.insert("1.0", self.settings.get("proxy_list", ""))
+        self.proxy_text.bind("<KeyRelease>", lambda e: self._update_proxy_info())
+        self.pcount_var.trace_add("write", lambda *_: self._update_proxy_info())
+        self._proxy_anchor = top
+        self._sync_proxy_mode()
+
+        flow_row = ttk.Frame(fg)
+        flow_row.pack(fill=tk.X, padx=6, pady=(0, 2))
+        ttk.Label(flow_row, text="Luồng vào trang đăng ký:").pack(side=tk.LEFT)
+        self.flow_var = tk.StringVar(value=self.settings.get("flow", "google"))
+        for value, text in shopee_signup.FLOWS.items():
+            ttk.Radiobutton(flow_row, text=text, value=value, variable=self.flow_var).pack(side=tk.LEFT, padx=(6, 0))
+        ttk.Button(flow_row, text="▶ Chạy luồng đã chọn", command=lambda: self.on_step("flow")).pack(
+            side=tk.LEFT, padx=(12, 4))
+        self.autonav_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(flow_row, text="Tự chạy luồng khi mở profile", variable=self.autonav_var).pack(
+            side=tk.LEFT, padx=8)
+
+        link_row = ttk.Frame(fg)
+        link_row.pack(fill=tk.X, padx=6, pady=(0, 2))
+        ttk.Label(link_row, text="Link vào thẳng:").pack(side=tk.LEFT)
+        self.link_var = tk.StringVar(value=self.settings.get("signup_url") or shopee_signup.SIGNUP_URL)
+        ttk.Entry(link_row, textvariable=self.link_var, width=78).pack(side=tk.LEFT, padx=(4, 4), fill=tk.X, expand=True)
+        ttk.Button(link_row, text="↺ Mặc định", command=lambda: self.link_var.set(shopee_signup.SIGNUP_URL)).pack(
+            side=tk.LEFT)
+        ttk.Label(fg, text="Luồng Google sẽ bấm kết quả cùng tên miền với link này (vd shopee.com.my).",
+                  foreground="#555").pack(anchor="w", padx=8)
+
+        steps = ttk.Frame(fg)
+        steps.pack(fill=tk.X, padx=6, pady=(0, 4))
+        ttk.Label(steps, text="Từ khoá Google:").pack(side=tk.LEFT)
+        self.query_var = tk.StringVar(value=self.settings.get("query") or shopee_signup.DEFAULT_QUERY)
+        ttk.Entry(steps, textvariable=self.query_var, width=16).pack(side=tk.LEFT, padx=(4, 8))
+        for text, step in (("① Tìm Google", "google"), ("② Vào Shopee", "shopee"),
+                           ("③ Bấm Sign Up", "signup"), ("⇢ Vào thẳng link đăng ký", "direct")):
+            ttk.Button(steps, text=text, command=lambda st=step: self.on_step(st)).pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Label(fg, text="Các bước áp dụng cho profile đang chọn (không chọn = tất cả). "
+                           "Gặp captcha Google/Shopee app sẽ chờ bạn tự giải rồi chạy tiếp.",
+                  foreground="#555").pack(anchor="w", padx=8)
+
+        mid = ttk.Frame(fg)
+        mid.pack(fill=tk.X, padx=6, pady=2)
+        pcols = ("name", "port", "state", "phone", "code")
+        pheads = ("Profile", "CDP", "Trạng thái", "Số đã điền", "Mã OTP")
+        pwidths = (160, 60, 220, 120, 90)
+        self.ptree = ttk.Treeview(mid, columns=pcols, show="headings", height=5, selectmode="extended")
+        self._enable_drag_select(self.ptree)
+        self.ptree.bind("<Control-c>", self.on_copy_profile_names)
+        for col, head, width in zip(pcols, pheads, pwidths):
+            self.ptree.heading(col, text=head)
+            self.ptree.column(col, width=width, anchor="w" if col in {"name", "state"} else "center")
+        psb = ttk.Scrollbar(mid, orient=tk.VERTICAL, command=self.ptree.yview)
+        self.ptree.configure(yscrollcommand=psb.set)
+        self.ptree.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        psb.pack(side=tk.LEFT, fill=tk.Y)
+
+        bot = ttk.Frame(fg)
+        bot.pack(fill=tk.X, padx=6, pady=(2, 6))
+        for text, cmd in (("📱 Điền số cho TẤT CẢ", self.on_fill_all),
+                          ("📱 Điền số profile đã chọn", self.on_fill_selected),
+                          ("🔢 Điền mã OTP", self.on_fill_otp),
+                          ("↻ Nạp profile đang mở", self.on_load_running),
+                          ("▦ Xếp lại cửa sổ", self.on_arrange),
+                          ("⏹ Đóng profile vừa tạo", self.on_close_profiles),
+                          ("🗑 Xoá profile vừa tạo", self.on_delete_profiles),
+                          ("🧹 Clear bảng (giữ profile)", self.on_clear_profiles),
+                          ("📋 Copy tên profile", self.on_copy_profile_names)):
+            ttk.Button(bot, text=text, command=cmd).pack(side=tk.LEFT, padx=(0, 4))
+        self.autofill_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(bot, text="Tự điền OTP", variable=self.autofill_var).pack(side=tk.LEFT, padx=8)
+        self.topmost_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(bot, text="📌 Ghim trên cùng", variable=self.topmost_var,
+                        command=lambda: self.attributes("-topmost", self.topmost_var.get())).pack(side=tk.LEFT)
+        self.profiles = {}          # profile_id -> {"id","name","port","state","order_id","slot"}
+        self.groups = {}
+
+        fsel = ttk.LabelFrame(self, text="Đơn đang chọn")
+        fsel.pack(fill=tk.X, **pad)
+        big = ("Consolas", 18, "bold")
+        self.sel_phone_var = tk.StringVar(value="—")
+        self.sel_code_var = tk.StringVar(value="—")
+        self.sel_info_var = tk.StringVar(value="Chọn một đơn trong bảng.")
+        ttk.Label(fsel, text="Số:").grid(row=0, column=0, sticky="w", padx=(8, 4), pady=6)
+        ttk.Label(fsel, textvariable=self.sel_phone_var, font=big, width=13).grid(row=0, column=1, sticky="w")
+        ttk.Button(fsel, text="📋 Copy số", command=lambda: self.on_copy("phone_local")).grid(
+            row=0, column=2, padx=(4, 24), ipady=4)
+        ttk.Label(fsel, text="Mã OTP:").grid(row=0, column=3, sticky="w", padx=(0, 4))
+        ttk.Label(fsel, textvariable=self.sel_code_var, font=big, foreground="#0a7a0a", width=9).grid(
+            row=0, column=4, sticky="w")
+        ttk.Button(fsel, text="📋 Copy mã", command=lambda: self.on_copy("code")).grid(
+            row=0, column=5, padx=4, ipady=4)
+        ttk.Label(fsel, textvariable=self.sel_info_var, foreground="#555").grid(
+            row=1, column=0, columnspan=6, sticky="w", padx=8, pady=(0, 6))
+
+        f3 = ttk.LabelFrame(self, text="Đơn thuê số  (bấm vào ô Số hoặc Mã OTP để copy nhanh)")
+        f3.pack(fill=tk.BOTH, expand=True, **pad)
+        cols = ("phone_local", "phone", "code", "status", "remain", "cost", "profile", "id")
+        heads = ("Số (điền Shopee)", "Số quốc tế", "Mã OTP", "Trạng thái", "Còn lại", "Giá", "Profile", "Mã đơn")
+        widths = (120, 120, 90, 110, 60, 60, 130, 200)
+        self.tree = ttk.Treeview(f3, columns=cols, show="headings", selectmode="extended")
+        for col, head, width in zip(cols, heads, widths):
+            self.tree.heading(col, text=head)
+            self.tree.column(col, width=width, anchor="w" if col in {"id"} else "center")
+        self.tree.tag_configure("ok", background="#e3f7e3")
+        self.tree.tag_configure("closed", foreground="#888")
+        sb = ttk.Scrollbar(f3, orient=tk.VERTICAL, command=self.tree.yview)
+        self.tree.configure(yscrollcommand=sb.set)
+        self.tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(6, 0), pady=6)
+        sb.pack(side=tk.LEFT, fill=tk.Y, pady=6)
+        self.tree.bind("<Double-1>", self._on_double_click)
+        self.tree.bind("<<TreeviewSelect>>", lambda e: self._update_selected())
+        self._enable_drag_select(self.tree)
+        self.tree.bind("<ButtonRelease-1>", self._on_cell_click, add="+")
+        self.tree.bind("<Button-3>", self._popup)
+
+        self.menu = tk.Menu(self, tearoff=0)
+        self.menu.add_command(label="Copy số (bỏ 60)", command=lambda: self.on_copy("phone_local"))
+        self.menu.add_command(label="Copy số quốc tế", command=lambda: self.on_copy("phone"))
+        self.menu.add_command(label="Copy mã OTP", command=lambda: self.on_copy("code"))
+        self.menu.add_separator()
+        self.menu.add_command(label="Xin mã mới", command=self.on_retry)
+        self.menu.add_command(label="Hoàn tất đơn", command=self.on_finish)
+        self.menu.add_command(label="Hủy đơn (hoàn tiền)", command=self.on_cancel)
+        self.menu.add_command(label="Hủy TẤT CẢ số chưa có mã", command=self.on_cancel_all)
+
+        brow = ttk.Frame(self)
+        brow.pack(fill=tk.X, padx=8)
+        for text, cmd in (("Copy số", lambda: self.on_copy("phone_local")),
+                          ("Copy mã", lambda: self.on_copy("code")),
+                          ("🔁 Xin mã mới", self.on_retry),
+                          ("✔ Hoàn tất", self.on_finish),
+                          ("✖ Hủy (hoàn tiền)", self.on_cancel),
+                          ("✖✖ Hủy tất cả số chưa có mã", self.on_cancel_all),
+                          ("Ẩn đơn đã đóng", self.on_clear_closed)):
+            ttk.Button(brow, text=text, command=cmd).pack(side=tk.LEFT, padx=(0, 4), pady=2)
+
+        flog = ttk.LabelFrame(self, text="Nhật ký")
+        flog.pack(fill=tk.X, **pad)
+        self.log_box = ScrolledText(flog, height=7, wrap="word", font=("Consolas", 9), state="disabled")
+        self.log_box.pack(fill=tk.X, padx=6, pady=6)
+        self.log_box.tag_configure("error", foreground="#c00")
+
+    # ------------------------------------------------------------ helpers
+    def log(self, text, tag=None):
+        self.log_box.configure(state="normal")
+        self.log_box.insert(tk.END, f"{datetime.now():%H:%M:%S}  {text}\n", tag)
+        self.log_box.see(tk.END)
+        self.log_box.configure(state="disabled")
+
+    def run_bg(self, fn, done=None, label=""):
+        """Chạy fn ở luồng nền; done(result) chạy lại trên luồng giao diện."""
+        def worker():
+            try:
+                result = fn()
+                self.events.put(("call", done, result))
+            except FiveTotpError as error:
+                self.events.put(("error", f"{label}: {error}" if label else str(error)))
+                if getattr(error, "token", None) in ("NETWORK", "BAD_KEY"):
+                    self.events.put(("call", lambda _r, e=error: self._net_report_error(e), None))
+            except TimeoutError as error:
+                self.events.put(("error", f"{label}: {error}" if label else str(error)))
+            except Exception as error:
+                traceback.print_exc()
+                self.events.put(("error", f"{label}: {type(error).__name__}: {error}"))
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _drain_events(self):
+        try:
+            while True:
+                kind, *rest = self.events.get_nowait()
+                if kind == "call":
+                    done, result = rest
+                    if done:
+                        done(result)
+                elif kind == "error":
+                    self.log(rest[0], "error")
+                elif kind == "status":
+                    self._apply_status(*rest)
+                elif kind == "revert":
+                    oid, prev = rest
+                    if oid in self.orders:
+                        self.orders[oid]["status"] = prev
+                        self._render(oid)
+        except queue.Empty:
+            pass
+        if not self.closed:
+            self.after(150, self._drain_events)
+
+    def selected_ids(self, silent=False):
+        ids = [i for i in self.tree.selection() if i in self.orders]
+        if not ids and not silent:
+            messagebox.showinfo("Chưa chọn", "Hãy chọn một hoặc nhiều đơn trong bảng.", parent=self)
+        return ids
+
+    def _render(self, oid):
+        o = self.orders[oid]
+        remain = ""
+        if o["status"] not in CLOSED and o.get("end"):
+            secs = int((o["end"] - datetime.now(timezone.utc)).total_seconds())
+            remain = f"{secs // 60}:{secs % 60:02d}" if secs > 0 else "0:00"
+        values = (o["phone_local"], o["phone"], o.get("code") or "", STATUS_TEXT.get(o["status"], o["status"]),
+                  remain, self._cost_text(o), o.get("profile") or "", oid)
+        tags = ("ok",) if o["status"] == "ok" else ("closed",) if o["status"] in CLOSED else ()
+        if self.tree.exists(oid):
+            self.tree.item(oid, values=values, tags=tags)
+        else:
+            self.tree.insert("", 0, iid=oid, values=values, tags=tags)
+        if oid in self.tree.selection()[:1]:
+            self._update_selected()
+
+    def _update_selected(self):
+        ids = self.selected_ids(silent=True)
+        if not ids:
+            self.sel_phone_var.set("—")
+            self.sel_code_var.set("—")
+            self.sel_info_var.set("Chọn một đơn trong bảng.")
+            return
+        o = self.orders[ids[0]]
+        self.sel_phone_var.set(o["phone_local"])
+        self.sel_code_var.set(o.get("code") or "—")
+        extra = f" · đang chọn {len(ids)} đơn" if len(ids) > 1 else ""
+        self.sel_info_var.set(f"+{o['phone']} · {STATUS_TEXT.get(o['status'], o['status'])} · "
+                              f"{o.get('cost') or '?'} USD · đơn {ids[0]}{extra}")
+
+    def _select(self, oid):
+        if self.tree.exists(oid):
+            self.tree.selection_set(oid)
+            self.tree.see(oid)
+    def _add_order(self, order):
+        start = parse_utc(order.get("start_time"))
+        end = parse_utc(order.get("end_time")) or (start + timedelta(minutes=ORDER_MINUTES) if start else None)
+        order.update(status=order.get("status", "waiting"), end=end, code=order.get("code"), start=start)
+        self.orders[order["id"]] = order
+        self._render(order["id"])
+
+    # ------------------------------------------------------------ actions
+    @property
+    def client(self):
+        """Client của nguồn sim đang chọn (None nếu chưa kết nối)."""
+        return self.clients.get(self.provider)
+
+    def _client_for(self, order):
+        return self.clients.get(order.get("provider") or "5totp")
+
+    @staticmethod
+    def _stored_key(name):
+        info = PROVIDERS[name]
+        key = os.environ.get(info["env"], "").strip()
+        if not key and info["key_file"].is_file():
+            key = info["key_file"].read_text(encoding="utf-8").strip()
+        return key
+
+    def _label(self, name=None):
+        return PROVIDERS[name or self.provider]["label"]
+
+    def _source_text(self):
+        return f"{self._label()}/{self.server}" if self.provider == "2ndline" else self._label()
+
+    def _update_title(self):
+        self.title(f"{self._source_text()} · Thuê số Shopee · {self.country_name}")
+
+    def _cost_text(self, o):
+        cost = o.get("cost") or ""
+        name = o.get("provider") or "5totp"
+        if name == "5totp":
+            return cost
+        return f"{cost} · {self._label(name)}" + (f"/{o['server']}" if o.get("server") else "")
+
+    def _sync_server_box(self):
+        """Ô Server chỉ dùng cho 2ndLine."""
+        self.server_box.configure(state="normal" if self.provider == "2ndline" else "disabled")
+
+    def on_server(self):
+        server = self.server_var.get().strip().lower()
+        if not server:
+            self.server_var.set(self.server)
+            return
+        if server == self.server:
+            return
+        self.server = server
+        self.server_var.set(server)
+        self.tiers, self.country_list = [], []
+        self.country_box["values"] = []
+        self.min_price_var.set("")
+        self.max_price_var.set("")
+        self.price_var.set("Giá: đang tải…")
+        self._update_title()
+        self._save_settings()
+        self.log(f"Đổi server 2ndLine: {server}.")
+        if self.provider == "2ndline" and self.key_var.get().strip():
+            self.on_connect()
+
+    def on_provider(self):
+        index = self.provider_box.current()
+        name = list(PROVIDERS)[index] if 0 <= index < len(PROVIDERS) else self.provider
+        if name == self.provider:
+            return
+        self.keys[self.provider] = self.key_var.get().strip()
+        self.provider = name
+        self.key_var.set(self.keys.get(name) or self._stored_key(name))
+        self.tiers, self.country_list = [], []
+        self.country_box["values"] = []
+        self.min_price_var.set("")
+        self.max_price_var.set("")
+        self.balance_var.set("Số dư: —")
+        self.price_var.set("Giá: —")
+        self._sync_server_box()
+        self._update_title()
+        self._save_settings()
+        if not getattr(PROVIDERS[name]["cls"], "supports_min_price", True):
+            self.log(f"{self._label()} không hỗ trợ giá min: chỉ áp dụng giá max.")
+        if self.key_var.get().strip():
+            self.on_connect()
+        else:
+            self.log(f"Đã chọn nguồn {self._label()}. Nhập API key rồi bấm Kết nối.")
+
+    def on_connect(self, provider=None):
+        """Kết nối nguồn sim (mặc định nguồn đang chọn, key lấy từ ô nhập)."""
+        name = provider or self.provider
+        key = (self.key_var.get() if name == self.provider and provider is None else self.keys.get(name, "")).strip()
+        if not key:
+            messagebox.showwarning("Thiếu key", f"Nhập API key {self._label(name)}.", parent=self)
+            return
+        try:
+            extra = {"provider": self.server} if name == "2ndline" else {}
+            client = PROVIDERS[name]["cls"](key, service=SHOPEE, country=self.country, **extra)
+        except FiveTotpError as error:
+            self.log(str(error), "error")
+            return
+        self.clients[name] = client
+        self.keys[name] = key
+        self.log(f"Đang kết nối {self._label(name)}" + (f" ({self.server})" if name == "2ndline" else "") + "…")
+        if name == self.provider:
+            self.on_refresh()
+            self.run_bg(lambda: (client.countries(), client.active(), name), self._load_countries_and_active,
+                        f"Tải quốc gia / đơn đang mở {self._label(name)}")
+        else:
+            self.run_bg(lambda: (client.active(), name), lambda r: self._load_active(*r),
+                        f"Tải đơn đang mở {self._label(name)}")
+
+    def on_save_key(self):
+        key = self.key_var.get().strip()
+        if not key:
+            return
+        path = PROVIDERS[self.provider]["key_file"]
+        path.write_text(key, encoding="utf-8")
+        self.log(f"Đã lưu key {self._label()} vào {path.name}")
+
+    def on_refresh(self):
+        if not self.client:
+            return
+        client, country, source = self.client, self.country, self._source_text()
+        self.run_bg(lambda: (client.balance(), client.price(country), country, source), self._show_account, "Làm mới")
+
+    @staticmethod
+    def _country_label(c):
+        if c.get("count") is None:
+            return f"{c['name']} (+{c['phone_code']})"
+        return f"{c['name']} (+{c['phone_code']}) · {c['count']:,} số · từ {c['cost']} USD"
+
+    def _load_countries_and_active(self, result):
+        countries, active, name = result
+        self._load_active(active, name)
+        if name != self.provider:
+            return
+        self.country_list = countries
+        self.phone_codes = {c["id"]: c["phone_code"] for c in countries}
+        self.country_box["values"] = [self._country_label(c) for c in countries]
+        current = next((c for c in countries if c["id"] == self.country), None)
+        if current:
+            self.country_var.set(self._country_label(current))
+        else:
+            self.log(f"{self._label()} hiện không có số Shopee ở {self.country_name}, chọn quốc gia khác.")
+
+    def on_country(self):
+        index = self.country_box.current()
+        if index < 0 or index >= len(self.country_list):
+            return
+        c = self.country_list[index]
+        if c["id"] == self.country:
+            return
+        self.country, self.country_name = c["id"], c["name"]
+        if self.client:
+            self.client.country = c["id"]
+        self._update_title()
+        self.min_price_var.set("")
+        self.max_price_var.set("")
+        self.tiers = []
+        self.price_var.set("Giá: đang tải…")
+        self._save_settings()
+        self.log(f"Đổi quốc gia thuê số: {c['name']} (+{c['phone_code']}). Nhớ đổi proxy / link đăng ký "
+                 "cho khớp quốc gia nếu cần.")
+        self.on_refresh()
+
+    # ------------------------------------------------- kết nối mạng IPv4 / IPv6
+    def _set_net_status(self, text, color):
+        self.net_status_var.set(text)
+        self.net_status.configure(fg=color)
+
+    def _net_report_ok(self, provider):
+        info = netmode.last_connection(PROVIDERS[provider]["host"]) or {}
+        via = f" qua {info['family']} {info['ip']} · {info['ms']} ms" if info.get("ok") else ""
+        if self.api_proxy_kind_var.get() == "custom" and "SOCKS5" not in via:
+            via = f" qua {netmode.proxy_label()}"
+        self._set_net_status(f"🟢 {self._label(provider)}: đã kết nối{via} · "
+                             f"{netmode.MODES[netmode.get_mode()]} · {datetime.now():%H:%M:%S}", "#080")
+
+    def _net_report_error(self, error):
+        provider = "2ndline" if isinstance(error, SecondLineError) else "5totp"
+        when = f"{datetime.now():%H:%M:%S}"
+        mode = netmode.MODES[netmode.get_mode()]
+        if error.token == "BAD_KEY":
+            self._set_net_status(f"🟡 {self._label(provider)}: mạng OK (tới được máy chủ) nhưng API key sai · {when}",
+                                 "#b60")
+            return
+        reason = netmode.explain(getattr(error, "cause", None) or getattr(error, "detail", "") or str(error))
+        where = f"{mode}, {netmode.proxy_label()}"
+        self._set_net_status(f"🔴 {self._label(provider)}: không kết nối được ({where}) – {reason} · {when}", "#c00")
+        self.log(f"⚠ Lỗi mạng {self._label(provider)} ({where}): {reason}. Thử đổi 'Gọi API qua' sang "
+                 "Chỉ IPv4 / Chỉ IPv6, hoặc dùng 'Proxy riêng', rồi bấm 🔌 Kiểm tra kết nối để khoanh vùng.",
+                 "error")
+
+    def _sync_api_proxy_widgets(self, apply=True):
+        custom = self.api_proxy_kind_var.get() == "custom"
+        self.api_proxy_entry.configure(state="normal" if custom else "disabled")
+        self.api_proxy_type_box.configure(state="readonly" if custom else "disabled")
+        if apply and (not custom or self.api_proxy_var.get().strip()):
+            self.on_api_proxy()
+        elif apply:
+            self.api_proxy_entry.focus_set()
+            self.log("Nhập proxy cho API (host:port hoặc host:port:user:pass) rồi bấm ✔ Áp dụng proxy.")
+
+    def on_api_proxy(self):
+        kind, ptype = self.api_proxy_kind_var.get(), self.api_proxy_type_var.get()
+        try:
+            netmode.set_proxy(kind, self.api_proxy_var.get(), ptype)
+        except ValueError as error:
+            messagebox.showwarning("Proxy sai", f"Proxy cho API không hợp lệ: {error}", parent=self)
+            return
+        self._save_settings()
+        self.log(f"Proxy cho API thuê số: {netmode.proxy_label()}.")
+        self.on_net_check()
+        if self.client:
+            self.on_refresh()
+
+    def on_net_mode(self):
+        mode = self.net_mode_var.get()
+        netmode.set_mode(mode)
+        self.settings["net_mode"] = mode
+        self._save_settings()
+        self.log(f"Gọi API thuê số qua: {netmode.MODES[mode]}.")
+        self.on_net_check()
+        if self.client:
+            self.on_refresh()
+
+    def on_net_check(self):
+        """Chẩn đoán cả hai nguồn: DNS, TCP IPv4 / IPv6 riêng, rồi HTTPS theo chế độ đang chọn."""
+        mode = netmode.MODES[netmode.get_mode()]
+        self._set_net_status(f"⏳ Đang kiểm tra kết nối ({mode})…", "#06c")
+        self.log(f"🔌 Kiểm tra kết nối tới API thuê số (chế độ {mode})…")
+        targets = [(name, PROVIDERS[name]["test_url"]) for name in
+                   sorted(PROVIDERS, key=lambda n: n != self.provider)]
+
+        def work():
+            return [(name, *netmode.diagnose(url)) for name, url in targets]
+
+        def done(results):
+            for _name, _ok, lines in results:
+                for line in lines:
+                    self.log(line, None if "✖" not in line else "error")
+            summary = " | ".join(f"{self._label(n)} {'✔' if ok else '✖'}" for n, ok, _ in results)
+            all_ok = all(ok for _, ok, _ in results)
+            current_ok = next(ok for n, ok, _ in results if n == self.provider)
+            color = "#080" if all_ok else ("#b60" if current_ok else "#c00")
+            icon = "🟢" if all_ok else ("🟡" if current_ok else "🔴")
+            self._set_net_status(f"{icon} Kiểm tra ({mode}): {summary} · {datetime.now():%H:%M:%S}"
+                                 + ("" if all_ok else " – xem chi tiết ở nhật ký"), color)
+        self.run_bg(work, done, "Kiểm tra kết nối")
+
+    def _save_settings(self):
+        self.settings["net_mode"] = netmode.get_mode()
+        self.settings.update(api_proxy_kind=self.api_proxy_kind_var.get(), api_proxy_type=self.api_proxy_type_var.get(),
+                             api_proxy=self.api_proxy_var.get().strip())
+        self.settings.update(proxy_mode=self.proxy_mode_var.get(), proxy=self.proxy_var.get().strip(),
+                             proxy_list=self.proxy_text.get("1.0", "end").strip())
+        self.settings.update(provider=self.provider, server=self.server, country=self.country, country_name=self.country_name,
+                             signup_url=self.link_var.get().strip(), flow=self.flow_var.get(),
+                             query=self.query_var.get().strip())
+        save_settings(self.settings)
+
+    def _signup_url(self):
+        """Link vào thẳng đã chuẩn hoá; sai thì báo và ném ValueError."""
+        try:
+            return shopee_signup.normalize_url(self.link_var.get())
+        except ValueError as error:
+            messagebox.showwarning("Link sai", str(error), parent=self)
+            raise
+
+    def _show_account(self, result):
+        balance, price, country, source = result
+        if country != self.country or source != self._source_text():
+            return                      # kết quả cũ của quốc gia / nguồn / server trước
+        self.balance_var.set(f"Số dư: {balance:.4f} USD")
+        self._net_report_ok(self.provider)
+        tiers = sorted(price.get("tiers", {}).items(), key=lambda kv: float(kv[0]))
+        if tiers:
+            self.price_var.set(f"Giá rẻ nhất: {price.get('cost')} USD · còn {price.get('count') or 0:,} số · "
+                               f"{len(tiers)} mức giá")
+        else:
+            self.price_var.set(f"⚠ {self._source_text()} không có số Shopee ở {self.country_name}")
+        self.tiers = tiers
+        values = [f"{p}  ({n:,} số)" for p, n in tiers]
+        self.max_price_box["values"] = values
+        self.min_price_box["values"] = values
+        self._update_range_info()
+
+    def _load_active(self, items, provider="5totp"):
+        added = 0
+        for a in items:
+            if a.get("serviceCode") != SHOPEE:
+                continue
+            if a["activationId"] in self.orders:
+                continue
+            phone = str(a.get("phoneNumber", ""))
+            code = a.get("smsCode")
+            try:
+                country = int(a.get("countryCode"))
+            except (TypeError, ValueError):
+                country = None
+            dial = self.phone_codes.get(country, "60" if country == MALAYSIA else "")
+            self._add_order({
+                "id": a["activationId"], "phone": phone, "country": country, "provider": provider,
+                "phone_local": phone[len(dial):] if dial and phone.startswith(dial) else phone,
+                "cost": a.get("activationCost"), "start_time": a.get("activationTime"),
+                "status": "ok" if code else "waiting", "code": code,
+            })
+            added += 1
+        self.log(f"Đã kết nối {self._label(provider)}. Tải {added} đơn Shopee đang mở.")
+
+    def on_rent(self):
+        if not self.client:
+            messagebox.showwarning("Chưa kết nối", "Nhập API key rồi bấm Kết nối.", parent=self)
+            return
+        try:
+            min_price, max_price = self._price_range()
+        except ValueError:
+            return
+        try:
+            qty = max(1, min(20, int(self.qty_var.get())))
+        except (tk.TclError, ValueError):
+            qty = 1
+        client, country, cname, provider = self.client, self.country, self.country_name, self.provider
+        if min_price and not getattr(client, "supports_min_price", True):
+            self.log(f"{self._label()} không hỗ trợ giá min, bỏ qua giá min.")
+            min_price = None
+        self.rent_btn.configure(state="disabled")
+        self.log(f"Đang thuê {qty} số {cname}{self._range_text(min_price, max_price)}…")
+
+        def work():
+            got, errors = [], []
+            for _ in range(qty):
+                try:
+                    got.append(client.rent(max_price, min_price, country))
+                except FiveTotpError as error:
+                    errors.append(str(error))
+                    if error.token in {"NO_BALANCE", "BAD_KEY", "BANNED", "NO_NUMBERS", "WRONG_MAX_PRICE", "BAD_PRICE"}:
+                        break
+            return got, errors
+
+        def done(result):
+            got, errors = result
+            self.rent_btn.configure(state="normal")
+            for order in got:
+                order["provider"] = provider
+                self._add_order(order)
+                self.log(f"Thuê được +{order['phone']} · {order['cost']} USD · đơn {order['id']}")
+            if got:
+                self._select(got[-1]["id"])
+            for err in errors:
+                self.log(f"Thuê số lỗi: {err}", "error")
+            self.on_refresh()
+
+        def worker():
+            try:
+                self.events.put(("call", done, work()))
+            except Exception as error:
+                self.events.put(("call", done, ([], [f"{type(error).__name__}: {error}"])))
+        threading.Thread(target=worker, daemon=True).start()
+
+    def on_copy(self, field):
+        ids = self.selected_ids(silent=True)
+        values = [str(self.orders[i].get(field) or "") for i in ids]
+        values = [v for v in values if v]
+        if not values:
+            if not ids:
+                self.log("Chưa chọn đơn nào để copy.")
+            elif field == "code":
+                self.log("Đơn đang chọn chưa có mã OTP.")
+            return
+        self.clipboard_clear()
+        self.clipboard_append("\n".join(values))
+        self.log(f"Đã copy: {', '.join(values)}")
+
+    def _set_status_action(self, label, fn, new_status, need, ids=None):
+        """fn(client, activation_id) chạy nền với client đúng nguồn sim của từng đơn."""
+        for oid in (ids if ids is not None else self.selected_ids()):
+            o = self.orders[oid]
+            client = self._client_for(o)
+            if not client:
+                self.log(f"Bỏ qua {o['phone']}: chưa kết nối {self._label(o.get('provider') or '5totp')}.")
+                continue
+            if o["status"] not in need:
+                self.log(f"Bỏ qua {o['phone']}: không thể {label.lower()} khi đang '{STATUS_TEXT.get(o['status'])}'.")
+                continue
+            previous = o["status"]
+            if new_status == "cancel":
+                o["status"] = "cancelling"
+                self._render(oid)
+
+            def done(result, oid=oid, phone=o["phone"]):
+                self.orders[oid]["status"] = new_status
+                if new_status == "retry":
+                    self.orders[oid]["code"] = None
+                self._render(oid)
+                self.log(f"{label} {phone}: {result}")
+                self.on_refresh()
+
+            def fail_safe(oid=oid, prev=previous, call=fn, client=client):
+                try:
+                    return call(client, oid)
+                except Exception:
+                    self.events.put(("revert", oid, prev))
+                    raise
+            self.run_bg(fail_safe, done, f"{label} {o['phone']}")
+
+    def on_cancel(self):
+        self.log("Hủy đơn: nếu nguồn sim chưa cho hủy (5totp chặn ~2 phút đầu) app sẽ tự thử lại.")
+        self._set_status_action("Hủy", lambda c, i: c.cancel(i, wait_allowed=CANCEL_WAIT_SECONDS),
+                                "cancel", {"waiting", "retry"})
+
+    def on_cancel_all(self):
+        """Hủy hàng loạt mọi số đang chờ mã (chưa nhận OTP)."""
+        if not self.clients:
+            messagebox.showwarning("Chưa kết nối", "Kết nối nguồn sim trước.", parent=self)
+            return
+        ids = [i for i, o in self.orders.items() if o["status"] in {"waiting", "retry"} and not o.get("code")]
+        if not ids:
+            messagebox.showinfo("Không có số", "Không có số nào đang chờ mã để hủy.", parent=self)
+            return
+        phones = ", ".join(self.orders[i]["phone_local"] for i in ids[:8]) + (" …" if len(ids) > 8 else "")
+        if not messagebox.askyesno("Hủy hàng loạt", f"Hủy {len(ids)} số chưa có mã và hoàn tiền?\n{phones}",
+                                   parent=self):
+            return
+        self.log(f"Hủy hàng loạt {len(ids)} số. Nguồn nào chưa cho hủy (5totp chặn ~2 phút đầu) app tự thử lại.")
+        self._set_status_action("Hủy", lambda c, i: c.cancel(i, wait_allowed=CANCEL_WAIT_SECONDS),
+                                "cancel", {"waiting", "retry"}, ids=ids)
+
+    def _enable_drag_select(self, tree):
+        """Nhấn giữ chuột trái và kéo để bôi chọn nhiều dòng liên tiếp."""
+        state = {"anchor": None, "dragged": False}
+        tree._drag_state = state
+
+        def press(event):
+            state["dragged"] = False
+            state["anchor"] = tree.identify_row(event.y) or None
+
+        def motion(event):
+            anchor = state["anchor"]
+            if not anchor or not tree.exists(anchor):
+                return
+            if event.y < 0:
+                tree.yview_scroll(-1, "units")
+            elif event.y > tree.winfo_height():
+                tree.yview_scroll(1, "units")
+            row = tree.identify_row(max(1, min(event.y, tree.winfo_height() - 2)))
+            if not row:
+                return
+            items = tree.get_children("")
+            a, b = items.index(anchor), items.index(row)
+            if a == b and not state["dragged"]:
+                return
+            state["dragged"] = True
+            tree.selection_set(items[min(a, b):max(a, b) + 1])
+
+        tree.bind("<ButtonPress-1>", press, add="+")
+        tree.bind("<B1-Motion>", motion, add="+")
+
+    def on_finish(self):
+        self._set_status_action("Hoàn tất", lambda c, i: c.finish(i),
+                                "finished", {"ok", "waiting", "retry"})
+
+    def on_retry(self):
+        self._set_status_action("Xin mã mới", lambda c, i: c.request_another(i),
+                                "retry", {"ok"})
+
+    def on_clear_closed(self):
+        for oid in [i for i, o in self.orders.items() if o["status"] in CLOSED]:
+            del self.orders[oid]
+            if self.tree.exists(oid):
+                self.tree.delete(oid)
+
+    def _on_cell_click(self, event):
+        if getattr(self.tree, "_drag_state", {}).get("dragged") or event.state & 0x0005:
+            return  # đang bôi chọn nhiều dòng / giữ Shift-Ctrl: không copy
+        if self.tree.identify_region(event.x, event.y) != "cell":
+            return
+        field = {"#1": "phone_local", "#2": "phone", "#3": "code"}.get(self.tree.identify_column(event.x))
+        row = self.tree.identify_row(event.y)
+        if field and row in self.orders and self.orders[row].get(field):
+            self.tree.selection_set(row)
+            self.on_copy(field)
+
+    def _on_double_click(self, _event):
+        ids = self.selected_ids(silent=True)
+        if ids:
+            self.on_copy("code" if self.orders[ids[0]].get("code") else "phone_local")
+
+    def _popup(self, event):
+        row = self.tree.identify_row(event.y)
+        if row:
+            if row not in self.tree.selection():
+                self.tree.selection_set(row)
+            self.menu.tk_popup(event.x_root, event.y_root)
+
+    # ------------------------------------------------------------- GPM
+    def _show_groups(self, groups):
+        self.groups = {g["name"]: g["id"] for g in groups}
+        names = list(self.groups)
+        self.group_box["values"] = ["(không nhóm)"] + names
+        default = next((n for n in names if "shop" in n.lower() and "malay" in n.lower()), None)
+        self.group_var.set(default or "(không nhóm)")
+
+    @staticmethod
+    def _parse_price(text):
+        raw = text.split()
+        if not raw:
+            return None
+        value = raw[0].replace(",", ".")
+        float(value)                    # ValueError nếu không phải số
+        return value                    # giữ nguyên chuỗi (vd "0.0342") để khớp đúng mức giá
+
+    def _price_range(self, silent=False):
+        """(min, max) dạng chuỗi hoặc None. Sai thì báo và ném ValueError."""
+        try:
+            low = self._parse_price(self.min_price_var.get())
+            high = self._parse_price(self.max_price_var.get())
+        except ValueError:
+            if not silent:
+                messagebox.showwarning("Giá sai", "Giá min/max phải là số, ví dụ 0.05", parent=self)
+            raise
+        if low and high and float(low) > float(high):
+            if not silent:
+                messagebox.showwarning("Giá sai", f"Giá min ({low}) lớn hơn giá max ({high}).", parent=self)
+            raise ValueError("min > max")
+        return low, high
+
+    @staticmethod
+    def _range_text(low, high):
+        if low and high:
+            return f" (giá {low}–{high} USD)" if low != high else f" (đúng mức {low} USD)"
+        if low:
+            return f" (giá ≥ {low} USD)"
+        if high:
+            return f" (giá ≤ {high} USD)"
+        return ""
+
+    def _update_range_info(self):
+        try:
+            low, high = self._price_range(silent=True)
+        except ValueError:
+            self.range_var.set("⚠ Khoảng giá không hợp lệ (phải là số, min ≤ max).")
+            return
+        if not low and not high:
+            self.range_var.set("Để trống min/max = không giới hạn (max trống: lấy mức rẻ nhất có thể). "
+                               "Áp dụng cho cả nút Thuê số và Điền số.")
+            return
+        inside = [(p, n) for p, n in self.tiers
+                  if (not low or float(p) >= float(low)) and (not high or float(p) <= float(high))]
+        stock = sum(n for _, n in inside)
+        self.range_var.set(f"Khoảng giá{self._range_text(low, high)}: {len(inside)} mức, còn {stock:,} số. "
+                           "Áp dụng cho cả nút Thuê số và Điền số.")
+
+    # ------------------------------------------------- bảng profile
+    def _render_profile(self, pid):
+        pr = self.profiles[pid]
+        order = self.orders.get(pr.get("order_id") or "", {})
+        values = (pr["name"], pr.get("port") or "", pr.get("state", ""),
+                  order.get("phone_local", ""), order.get("code") or "")
+        if self.ptree.exists(pid):
+            self.ptree.item(pid, values=values)
+        else:
+            self.ptree.insert("", tk.END, iid=pid, values=values)
+
+    def _set_profile(self, pid, **changes):
+        if pid in self.profiles:
+            self.profiles[pid].update(changes)
+            self._render_profile(pid)
+
+    def _open_profiles(self):
+        return [p for p in self.profiles.values() if p.get("port") and p.get("state") != "Đã đóng"]
+
+    def _proxy_lines(self):
+        return [line.strip() for line in self.proxy_text.get("1.0", "end").splitlines() if line.strip()]
+
+    def _sync_proxy_mode(self):
+        each = self.proxy_mode_var.get() == "each"
+        self.proxy_entry.configure(state="disabled" if each else "normal")
+        if each:
+            self.proxy_frame.pack(fill=tk.X, padx=8, pady=(0, 4), after=self._proxy_anchor)
+        else:
+            self.proxy_frame.pack_forget()
+        self._update_proxy_info()
+
+    def _update_proxy_info(self):
+        try:
+            count = max(1, min(12, int(self.pcount_var.get())))
+        except (tk.TclError, ValueError):
+            count = 0
+        have = len(self._proxy_lines())
+        mark = "✔" if have >= count else "⚠"
+        self.proxy_info_var.set(f"{mark} Mỗi dòng 1 proxy: dòng 1 → profile 1, dòng 2 → profile 2… "
+                                f"Đã nhập {have}/{count} proxy (định dạng như ô proxy GPM, vd host:port:user:pass).")
+
+    def _proxies_for(self, count):
+        """Danh sách proxy cho từng profile mới, hoặc None nếu thiếu (đã báo người dùng)."""
+        if self.proxy_mode_var.get() != "each":
+            return [self.proxy_var.get().strip()] * count
+        lines = self._proxy_lines()
+        if len(lines) < count:
+            messagebox.showwarning("Thiếu proxy", f"Đang tạo {count} profile nhưng mới nhập {len(lines)} proxy.\n"
+                                   "Nhập đủ mỗi dòng 1 proxy, hoặc giảm số profile, hoặc chọn 'Dùng chung'.",
+                                   parent=self)
+            return None
+        if len(lines) > count:
+            self.log(f"Có {len(lines)} proxy, chỉ dùng {count} dòng đầu cho {count} profile.")
+        return lines[:count]
+
+    @staticmethod
+    def _proxy_short(proxy):
+        """Ẩn user/pass khi ghi log: chỉ giữ host:port."""
+        if not proxy:
+            return "không proxy"
+        body = proxy.split("://", 1)[-1]
+        body = body.rsplit("@", 1)[-1]
+        return ":".join(body.split(":")[:2])
+
+    def on_create_profiles(self):
+        try:
+            count = max(1, min(12, int(self.pcount_var.get())))
+        except (tk.TclError, ValueError):
+            count = 1
+        prefix = self.pname_var.get().strip() or "shopee_my"
+        group_id = self.groups.get(self.group_var.get())
+        proxies = self._proxies_for(count)
+        if proxies is None:
+            return
+        each_proxy = self.proxy_mode_var.get() == "each"
+        stamp = datetime.now().strftime("%m%d_%H%M")
+        autonav = self.autonav_var.get()
+        flow = self.flow_var.get()
+        query = self.query_var.get().strip() or shopee_signup.DEFAULT_QUERY
+        try:
+            url = self._signup_url()
+        except ValueError:
+            return
+        self._save_settings()
+        # Ô lưới tính trên tổng số cửa sổ đang mở + mới, để tất cả cùng nằm trên màn hình.
+        existing = self._open_profiles()
+        total = len(existing) + count
+        existing.sort(key=lambda p: p["slot"])
+        for i, p in enumerate(existing):
+            p["slot"] = i
+        if existing:
+            ports = [p["port"] for p in existing]
+            self.run_bg(lambda: [place_window(port, i, total) for i, port in enumerate(ports)],
+                        None, "Xếp cửa sổ")
+        self.create_btn.configure(state="disabled")
+        self.log(f"Đang tạo {count} profile, xếp {total} cửa sổ trên màn hình…")
+
+        def one(i):
+            slot = len(existing) + i
+            name = f"{prefix}_{stamp}_{i + 1:02d}"
+            proxy = proxies[i]
+            if each_proxy:
+                note = f"{name}: proxy {self._proxy_short(proxy)}"
+                self.events.put(("call", lambda _r, note=note: self.log(note), None))
+            try:
+                pid = shopee_signup.create_profile(name, group_id, proxy)
+            except Exception as error:
+                self.events.put(("error", f"Tạo profile {name}: {error}"))
+                return
+            self.events.put(("call", lambda _r: (self.profiles.__setitem__(pid, {
+                "id": pid, "name": name, "port": None, "state": "Đang mở…", "order_id": None, "slot": slot}),
+                self._render_profile(pid)), None))
+            try:
+                port = shopee_signup.open_browser(pid, slot, total)
+                self.events.put(("call", lambda _r: self._set_profile(pid, port=port, state="Đã mở trình duyệt"), None))
+            except Exception as error:
+                msg = f"Lỗi mở: {error}"[:60]
+                self.events.put(("call", lambda _r: self._set_profile(pid, state=msg), None))
+                self.events.put(("error", f"Mở {name}: {error}"))
+                return
+            if autonav:
+                self._run_nav(pid, name, port, "flow", query, flow, url)
+
+        def work():
+            # Tạo lần lượt (GPM xử lý từng yêu cầu), mỗi profile mở trong luồng riêng cho nhanh.
+            threads = []
+            for i in range(count):
+                t = threading.Thread(target=one, args=(i,), daemon=True)
+                t.start()
+                threads.append(t)
+                time.sleep(1.5)
+            for t in threads:
+                t.join()
+
+        def done(_r):
+            self.create_btn.configure(state="normal")
+            self.log("Đã xử lý xong các profile. Profile nào ở trạng thái '✅ Trang đăng ký' thì bấm 'Điền số'.")
+        self.run_bg(work, done, "Tạo profile")
+
+    def _notifier(self, pid):
+        def notify(state):
+            self.events.put(("call", lambda _r: self._set_profile(pid, state=state), None))
+        return notify
+
+    def _run_nav(self, pid, name, port, step, query, flow="google", url=shopee_signup.SIGNUP_URL):
+        """Chạy (trong luồng nền hiện tại) một bước điều hướng cho một profile. Trả True nếu thành công."""
+        notify = self._notifier(pid)
+        fn = {"google": lambda: shopee_signup.google_search(port, query, notify),
+              "shopee": lambda: shopee_signup.open_shopee_result(port, notify, site=shopee_signup.site_of(url)),
+              "signup": lambda: shopee_signup.click_signup(port, notify),
+              "direct": lambda: shopee_signup.direct_signup(port, notify, url),
+              "flow": lambda: shopee_signup.run_flow(port, flow, query, notify, url)}[step]
+        try:
+            fn()
+            return True
+        except Exception as error:
+            notify(f"Lỗi: {error}"[:70])
+            self.events.put(("error", f"{name}: {error}"))
+            return False
+
+    def on_step(self, step):
+        ids = list(self.ptree.selection()) or list(self.profiles)
+        targets = [p for p in self._profile_targets(ids) if p.get("port")]
+        if not targets:
+            self.log("Không có profile đang mở. Tạo profile hoặc bấm '↻ Nạp profile đang mở'.")
+            return
+        query = self.query_var.get().strip() or shopee_signup.DEFAULT_QUERY
+        flow = self.flow_var.get()
+        try:
+            url = self._signup_url()
+        except ValueError:
+            return
+        self._save_settings()
+        label = {"google": "Tìm Google", "shopee": "Vào Shopee", "signup": "Bấm Sign Up",
+                 "direct": "Vào thẳng link đăng ký",
+                 "flow": f"Luồng '{shopee_signup.FLOWS[self.flow_var.get()]}'"}[step]
+        self.log(f"{label} cho {len(targets)} profile…")
+
+        def work():
+            results = []
+            def one(pr):
+                results.append(self._run_nav(pr["id"], pr["name"], pr["port"], step, query, flow, url))
+            threads = [threading.Thread(target=one, args=(pr,), daemon=True) for pr in targets]
+            for t in threads:
+                t.start()
+                time.sleep(0.5)
+            for t in threads:
+                t.join()
+            return sum(results)
+        self.run_bg(work, lambda ok: self.log(f"{label}: xong {ok}/{len(targets)} profile."), label)
+
+    def on_arrange(self):
+        opened = sorted(self._open_profiles(), key=lambda p: p["slot"])
+        if not opened:
+            return
+        for i, p in enumerate(opened):
+            p["slot"] = i
+        self.run_bg(lambda: shopee_signup.arrange([p["port"] for p in opened]),
+                    lambda _r: self.log(f"Đã xếp {len(opened)} cửa sổ."), "Xếp cửa sổ")
+
+    def _profile_targets(self, ids):
+        return [self.profiles[i] for i in ids if i in self.profiles and self.profiles[i].get("state") != "Đã đóng"]
+
+    def on_load_running(self):
+        """Nạp các profile GPM đang mở (thuộc nhóm đang chọn) vào bảng, ví dụ sau khi mở lại công cụ."""
+        group_id = self.groups.get(self.group_var.get())
+
+        def work():
+            ports = running_profile_ports()
+            found = []
+            for prof in GPMClient().list_profiles():
+                if prof["id"] in ports and (not group_id or prof.get("group_id") == group_id):
+                    found.append((prof["id"], prof["name"], ports[prof["id"]]))
+            return found
+
+        def done(found):
+            added = 0
+            for pid, name, port in sorted(found, key=lambda x: x[1]):
+                if pid in self.profiles:
+                    self._set_profile(pid, port=port, state="Đang mở")
+                    continue
+                self.profiles[pid] = {"id": pid, "name": name, "port": port, "state": "Đang mở",
+                                      "order_id": None, "slot": len(self.profiles)}
+                self._render_profile(pid)
+                added += 1
+            where = f"nhóm '{self.group_var.get()}'" if group_id else "mọi nhóm"
+            self.log(f"Tìm thấy {len(found)} profile đang mở ({where}), thêm mới {added} vào bảng.")
+        self.run_bg(work, done, "Nạp profile")
+
+    def _fill_profiles(self, targets):
+        if not self.client:
+            messagebox.showwarning("Chưa kết nối", "Chọn nguồn sim, nhập API key rồi bấm Kết nối.", parent=self)
+            return
+        if not targets:
+            self.log("Không có profile nào cần điền số.")
+            return
+        try:
+            min_price, max_price = self._price_range()
+        except ValueError:
+            return
+        client = self.client
+        query = self.query_var.get().strip() or shopee_signup.DEFAULT_QUERY
+        flow = self.flow_var.get()
+        try:
+            url = self._signup_url()
+        except ValueError:
+            return
+        country, cname, provider = self.country, self.country_name, self.provider
+        if min_price and not getattr(client, "supports_min_price", True):
+            self.log(f"{self._label()} không hỗ trợ giá min, bỏ qua giá min.")
+            min_price = None
+        self._save_settings()
+        self.log(f"Đang thuê số {cname}{self._range_text(min_price, max_price)} và điền cho {len(targets)} profile…")
+
+        def one(pr):
+            pid = pr["id"]
+            if not pr.get("port"):
+                self.events.put(("call", lambda _r: self._set_profile(pid, state="Đang mở lại…"), None))
+                try:
+                    port = shopee_signup.open_browser(pid)
+                except Exception as error:
+                    msg = f"Lỗi mở: {error}"[:60]
+                    self.events.put(("call", lambda _r: self._set_profile(pid, state=msg), None))
+                    return
+                pr["port"] = port
+                self.events.put(("call", lambda _r: self._set_profile(pid, port=port), None))
+            # Chỉ thuê số khi đã ở trang đăng ký, tránh mất tiền thuê số vô ích.
+            try:
+                ready = shopee_signup.on_signup_page(pr["port"])
+            except Exception:
+                ready = False
+            if not ready and not self._run_nav(pid, pr["name"], pr["port"], "flow", query, flow, url):
+                return
+            self.events.put(("call", lambda _r: self._set_profile(pid, state="Đang thuê số…"), None))
+            try:
+                order = client.rent(max_price, min_price, country)
+            except Exception as error:
+                msg = f"Thuê lỗi: {error}"[:60]
+                self.events.put(("call", lambda _r: self._set_profile(pid, state=msg), None))
+                return
+            order.update(profile=pr["name"], port=pr["port"], profile_id=pid, provider=provider)
+
+            def attach(_r):
+                self._add_order(order)
+                self._set_profile(pid, order_id=order["id"], state="Đang điền số…")
+                self.log(f"{pr['name']}: thuê +{order['phone']} · {order['cost']} USD")
+            self.events.put(("call", attach, None))
+            try:
+                shopee_signup.fill_phone(pr["port"], order["phone_local"])
+                self.events.put(("call", lambda _r: self._set_profile(pid, state="⏳ Đã điền số: bấm NEXT + captcha"), None))
+            except Exception as error:
+                msg = f"Điền lỗi: {error}"[:60]
+                self.events.put(("call", lambda _r: self._set_profile(pid, state=msg), None))
+
+        def work():
+            threads = [threading.Thread(target=one, args=(pr,), daemon=True) for pr in targets]
+            for t in threads:
+                t.start()
+                time.sleep(0.3)
+            for t in threads:
+                t.join()
+            return len(threads)
+        self.run_bg(work, lambda n: (self.log(f"Xong điền số cho {n} profile. Tự bấm NEXT và giải captcha ở từng cửa sổ."),
+                                     self.on_refresh()), "Điền số")
+
+    def on_fill_all(self):
+        if not self.profiles:
+            self.log("Bảng profile đang trống. Bấm 'Tạo & mở profile', hoặc '↻ Nạp profile đang mở' "
+                     "nếu profile đã mở từ trước (ví dụ sau khi mở lại công cụ).")
+            return
+        candidates = self._profile_targets(list(self.profiles))
+        targets = [p for p in candidates if not p.get("order_id")]
+        if not targets:
+            has_number = sum(1 for p in candidates if p.get("order_id"))
+            closed = len(self.profiles) - len(candidates)
+            self.log(f"Không có profile nào cần điền số: {has_number} profile đã có số, {closed} profile đã đóng. "
+                     "Muốn điền lại số mới thì chọn profile rồi bấm 'Điền số profile đã chọn'.")
+            return
+        self._fill_profiles(targets)
+
+    def on_fill_selected(self):
+        ids = list(self.ptree.selection())
+        if not ids:
+            messagebox.showinfo("Chưa chọn", "Chọn profile trong bảng profile.", parent=self)
+            return
+        self._fill_profiles(self._profile_targets(ids))
+
+    def on_fill_otp(self):
+        # Ưu tiên profile đang chọn; không thì đơn đang chọn.
+        orders = [self.orders.get(self.profiles[i].get("order_id") or "") for i in self.ptree.selection()
+                  if i in self.profiles]
+        orders = [o for o in orders if o] or [self.orders[i] for i in self.selected_ids(silent=True)]
+        if not orders:
+            messagebox.showinfo("Chưa chọn", "Chọn profile (hoặc đơn) cần điền mã.", parent=self)
+            return
+        for o in orders:
+            if not o.get("code"):
+                self.log(f"+{o['phone']} chưa có mã OTP.")
+            elif not o.get("port"):
+                self.log(f"+{o['phone']} chưa gắn với profile nào.")
+            else:
+                self._fill_otp_for(o)
+
+    def _fill_otp_for(self, o):
+        code, port, name, pid = o["code"], o["port"], o.get("profile"), o.get("profile_id")
+        self.log(f"Đang điền mã {code} vào '{name}'…")
+
+        def done(_r):
+            self.log(f"Đã điền mã {code} vào '{name}'. Làm tiếp các bước còn lại trong trình duyệt.")
+            self._set_profile(pid, state="✅ Đã điền OTP")
+        self.run_bg(lambda: shopee_signup.fill_otp(port, code), done, f"Điền mã {name}")
+
+    def on_close_profiles(self):
+        targets = [p for p in self.profiles.values() if p.get("state") != "Đã đóng"]
+        if not targets:
+            return
+        self.log(f"Đang đóng {len(targets)} profile…")
+        for p in targets:
+            def done(_r, pid=p["id"]):
+                self._set_profile(pid, state="Đã đóng")
+            self.run_bg(lambda pid=p["id"]: shopee_signup.close_profile(pid), done, f"Đóng {p['name']}")
+
+    def on_delete_profiles(self):
+        targets = list(self.profiles.values())
+        if not targets:
+            return
+        if not messagebox.askyesno("Xoá profile",
+                                   f"Xoá vĩnh viễn {len(targets)} profile vừa tạo khỏi GPMLogin?\n\n"
+                                   + "\n".join(p["name"] for p in targets[:12]), parent=self):
+            return
+        self.log(f"Đang xoá {len(targets)} profile…")
+        for p in targets:
+            def done(_r, pid=p["id"], name=p["name"]):
+                self.profiles.pop(pid, None)
+                if self.ptree.exists(pid):
+                    self.ptree.delete(pid)
+                self.log(f"Đã xoá {name}")
+            self.run_bg(lambda pid=p["id"]: shopee_signup.delete_profile(pid), done, f"Xoá {p['name']}")
+
+    def on_copy_profile_names(self, _event=None):
+        """Copy tên profile đang chọn (không chọn thì copy tất cả trong bảng), mỗi tên 1 dòng."""
+        ids = [i for i in self.ptree.selection() if i in self.profiles] or \
+              [i for i in self.ptree.get_children() if i in self.profiles]
+        names = [self.profiles[i]["name"] for i in ids]
+        if not names:
+            self.log("Bảng profile đang trống, không có tên để copy.")
+            return
+        self.clipboard_clear()
+        self.clipboard_append("\n".join(names))
+        self.log(f"Đã copy {len(names)} tên profile: {', '.join(names)}")
+
+    def on_clear_profiles(self):
+        """Chỉ bỏ dòng khỏi bảng: không đóng, không xoá profile trong GPMLogin."""
+        selected = [i for i in self.ptree.selection() if i in self.profiles]
+        ids = selected or list(self.profiles)
+        if not ids:
+            return
+        if not selected and not messagebox.askyesno(
+                "Clear bảng profile",
+                f"Bỏ {len(ids)} profile khỏi bảng?\n\nProfile vẫn giữ nguyên trong GPMLogin "
+                "(không đóng, không xoá). Muốn hiện lại thì bấm \"↻ Nạp profile đang mở\".",
+                parent=self):
+            return
+        for pid in ids:
+            self.profiles.pop(pid, None)
+            if self.ptree.exists(pid):
+                self.ptree.delete(pid)
+        self.log(f"Đã bỏ {len(ids)} profile khỏi bảng (profile trong GPM giữ nguyên).")
+
+    # ----------------------------------------------------------- polling
+    def _apply_status(self, oid, status, code):
+        o = self.orders.get(oid)
+        if not o or o["status"] in CLOSED or o["status"] == "cancelling":
+            return
+        if status == "ok" and code and code != o.get("code"):
+            self.log(f"📩 OTP cho +{o['phone']}: {code}")
+            self.bell()
+            o["status"], o["code"] = status, code
+            self._render(oid)
+            self._select(oid)
+            if o.get("profile_id"):
+                self._set_profile(o["profile_id"], state="📩 Có mã OTP")
+            if o.get("port") and self.autofill_var.get():
+                self._fill_otp_for(o)
+            return
+        o["status"] = status
+        if code:
+            o["code"] = code
+        self._render(oid)
+
+    def _poll_loop(self):
+        while not self.closed:
+            time.sleep(POLL_SECONDS)
+            for oid, o in list(self.orders.items()):
+                if o["status"] not in {"waiting", "retry", "ok"}:
+                    continue
+                client = self._client_for(o)
+                if not client:
+                    continue
+                if o.get("end") and datetime.now(timezone.utc) > o["end"] + timedelta(seconds=30):
+                    self.events.put(("status", oid, "expired" if o["status"] != "ok" else "finished", None))
+                    continue
+                try:
+                    result = client.status(oid)
+                except FiveTotpError as error:
+                    if error.token == "NO_ACTIVATION":
+                        self.events.put(("status", oid, "expired", None))
+                    continue
+                except Exception:
+                    continue
+                self.events.put(("status", oid, result["status"], result["code"]))
+
+    def _tick(self):
+        for oid, o in self.orders.items():
+            if o["status"] not in CLOSED:
+                self._render(oid)
+        if not self.closed:
+            self.after(1000, self._tick)
+
+    def on_close(self):
+        open_orders = [o for o in self.orders.values() if o["status"] in {"waiting", "retry"}]
+        if open_orders and not messagebox.askyesno(
+                "Còn đơn đang chờ",
+                f"Còn {len(open_orders)} đơn đang chờ mã. Đóng cửa sổ thì app ngừng theo dõi "
+                "(đơn hết hạn không có mã thường được nguồn sim tự hoàn tiền). Vẫn đóng?", parent=self):
+            return
+        self.closed = True
+        self._save_settings()
+        self.destroy()
+        if self.standalone:
+            self.master.destroy()
+
+
+def main():
+    root = tk.Tk()
+    root.withdraw()
+    OtpWindow(root, standalone=True)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()

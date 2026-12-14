@@ -1,0 +1,17 @@
+.venv/
+__pycache__/
+*.pyc
+/.telegram-bot-token
+/cache.json
+
+# Build / chạy
+build/
+dist/
+*.log
+
+# Bí mật và dữ liệu cá nhân: key API, token, cài đặt (proxy có user/pass), đơn thuê số
+.*-api-key
+.telegram-bot-token
+.2ndline-orders.json
+shopee_tool_settings.json
+cache.json
