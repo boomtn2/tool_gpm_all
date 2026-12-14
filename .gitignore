@@ -6,7 +6,6 @@ __pycache__/
 
 # Build / chạy
 build/
-dist/
 *.log
 
 # Bí mật và dữ liệu cá nhân: key API, token, cài đặt (proxy có user/pass), đơn thuê số
