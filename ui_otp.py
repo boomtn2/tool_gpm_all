@@ -135,10 +135,45 @@ class OtpWindow(tk.Toplevel):
         self.run_bg(lambda: GPMClient().list_groups(), self._show_groups, "Tải nhóm GPM")
 
     # ------------------------------------------------------------------ UI
+    def _make_scroll_body(self):
+        """Khung chứa toàn bộ giao diện, cuộn dọc khi cửa sổ thấp hơn nội dung."""
+        canvas = tk.Canvas(self, highlightthickness=0, borderwidth=0)
+        vsb = ttk.Scrollbar(self, orient=tk.VERTICAL, command=canvas.yview)
+        canvas.configure(yscrollcommand=vsb.set)
+        vsb.pack(side=tk.RIGHT, fill=tk.Y)
+        canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        body = ttk.Frame(canvas)
+        item = canvas.create_window(0, 0, window=body, anchor="nw")
+
+        def relayout(_event=None):
+            # Rộng theo canvas; cao = max(nội dung, canvas) để bảng đơn vẫn giãn khi cửa sổ lớn.
+            width, height = canvas.winfo_width(), max(body.winfo_reqheight(), canvas.winfo_height())
+            canvas.itemconfigure(item, width=width, height=height)
+            canvas.configure(scrollregion=(0, 0, width, height))
+            if height <= canvas.winfo_height():
+                canvas.yview_moveto(0)
+
+        canvas.bind("<Configure>", relayout)
+        body.bind("<Configure>", lambda e: self.after_idle(relayout))
+
+        def on_wheel(event):
+            # Widget tự cuộn được (bảng, ô văn bản, combobox...) thì để nó tự xử lý.
+            if event.widget.winfo_class() in {"Treeview", "Text", "TCombobox", "TSpinbox", "Listbox"}:
+                return
+            if canvas.yview() == (0.0, 1.0):
+                return
+            canvas.yview_scroll(int(-event.delta / 120) or (-1 if event.delta > 0 else 1), "units")
+
+        # Gắn vào bindtag của cửa sổ này: mọi widget con đều nhận, không ảnh hưởng cửa sổ khác.
+        self.bind("<MouseWheel>", on_wheel, add="+")
+        self._scroll_canvas = canvas
+        return body
+
     def _build(self):
         pad = {"padx": 8, "pady": 4}
+        body = self._make_scroll_body()
 
-        f1 = ttk.LabelFrame(self, text="Nguồn sim")
+        f1 = ttk.LabelFrame(body, text="Nguồn sim")
         f1.pack(fill=tk.X, **pad)
         ttk.Label(f1, text="Nguồn:").pack(side=tk.LEFT, padx=(6, 4), pady=6)
         self.provider_var = tk.StringVar(value=PROVIDERS[self.provider]["label"])
@@ -166,7 +201,7 @@ class OtpWindow(tk.Toplevel):
         self.balance_var = tk.StringVar(value="Số dư: —")
         ttk.Label(f1, textvariable=self.balance_var, font=("Segoe UI", 10, "bold")).pack(side=tk.RIGHT, padx=8)
 
-        fnet_box = ttk.LabelFrame(self, text="Kết nối mạng tới API thuê số")
+        fnet_box = ttk.LabelFrame(body, text="Kết nối mạng tới API thuê số")
         fnet_box.pack(fill=tk.X, **pad)
         fnet = ttk.Frame(fnet_box)
         fnet.pack(fill=tk.X)
@@ -201,7 +236,7 @@ class OtpWindow(tk.Toplevel):
                                    font=("Segoe UI", 9, "bold"))
         self.net_status.pack(side=tk.LEFT, fill=tk.X, expand=True)
 
-        f2 = ttk.LabelFrame(self, text="Thuê số Shopee")
+        f2 = ttk.LabelFrame(body, text="Thuê số Shopee")
         f2.pack(fill=tk.X, **pad)
         crow = ttk.Frame(f2)
         crow.grid(row=0, column=0, columnspan=6, sticky="w", padx=6, pady=(6, 2))
@@ -238,7 +273,7 @@ class OtpWindow(tk.Toplevel):
         for var in (self.min_price_var, self.max_price_var):
             var.trace_add("write", lambda *_: self._update_range_info())
 
-        fg = ttk.LabelFrame(self, text="Đăng ký Shopee trên profile GPM  (captcha bạn tự giải trong trình duyệt)")
+        fg = ttk.LabelFrame(body, text="Đăng ký Shopee trên profile GPM  (captcha bạn tự giải trong trình duyệt)")
         fg.pack(fill=tk.X, **pad)
         top = ttk.Frame(fg)
         top.pack(fill=tk.X, padx=6, pady=(4, 2))
@@ -324,6 +359,8 @@ class OtpWindow(tk.Toplevel):
         self.ptree = ttk.Treeview(mid, columns=pcols, show="headings", height=5, selectmode="extended")
         self._enable_drag_select(self.ptree)
         self.ptree.bind("<Control-c>", self.on_copy_profile_names)
+        self.ptree.bind("<Button-3>", self._profile_popup)
+        self.ptree.bind("<Delete>", lambda e: self.on_delete_selected())
         for col, head, width in zip(pcols, pheads, pwidths):
             self.ptree.heading(col, text=head)
             self.ptree.column(col, width=width, anchor="w" if col in {"name", "state"} else "center")
@@ -332,27 +369,41 @@ class OtpWindow(tk.Toplevel):
         self.ptree.pack(side=tk.LEFT, fill=tk.X, expand=True)
         psb.pack(side=tk.LEFT, fill=tk.Y)
 
+        # Nút thao tác với bảng profile, chia theo nhóm cho dễ tìm.
         bot = ttk.Frame(fg)
         bot.pack(fill=tk.X, padx=6, pady=(2, 6))
-        for text, cmd in (("📱 Điền số cho TẤT CẢ", self.on_fill_all),
-                          ("📱 Điền số profile đã chọn", self.on_fill_selected),
-                          ("🔢 Điền mã OTP", self.on_fill_otp),
-                          ("↻ Nạp profile đang mở", self.on_load_running),
-                          ("▦ Xếp lại cửa sổ", self.on_arrange),
-                          ("⏹ Đóng profile vừa tạo", self.on_close_profiles),
-                          ("🗑 Xoá profile vừa tạo", self.on_delete_profiles),
-                          ("🧹 Clear bảng (giữ profile)", self.on_clear_profiles),
-                          ("📋 Copy tên profile", self.on_copy_profile_names)):
-            ttk.Button(bot, text=text, command=cmd).pack(side=tk.LEFT, padx=(0, 4))
         self.autofill_var = tk.BooleanVar(value=True)
-        ttk.Checkbutton(bot, text="Tự điền OTP", variable=self.autofill_var).pack(side=tk.LEFT, padx=8)
         self.topmost_var = tk.BooleanVar(value=False)
-        ttk.Checkbutton(bot, text="📌 Ghim trên cùng", variable=self.topmost_var,
-                        command=lambda: self.attributes("-topmost", self.topmost_var.get())).pack(side=tk.LEFT)
+        groups = (
+            ("Điền:", (("📱 Điền số cho TẤT CẢ", self.on_fill_all),
+                       ("📱 Điền số profile đã chọn", self.on_fill_selected),
+                       ("🔢 Điền mã OTP", self.on_fill_otp)),
+             lambda row: ttk.Checkbutton(row, text="Tự điền OTP khi có mã", variable=self.autofill_var)),
+            ("Bảng:", (("↻ Nạp profile đang mở", self.on_load_running),
+                       ("▦ Xếp lại cửa sổ", self.on_arrange),
+                       ("📋 Copy tên profile", self.on_copy_profile_names),
+                       ("🧹 Bỏ khỏi bảng (giữ profile)", self.on_clear_profiles)),
+             lambda row: ttk.Checkbutton(row, text="📌 Ghim trên cùng", variable=self.topmost_var,
+                                         command=lambda: self.attributes("-topmost", self.topmost_var.get()))),
+            ("Đóng / xoá:", (("⏹ Đóng profile trong bảng", self.on_close_profiles),
+                             ("🗑 Xoá profile đã chọn", self.on_delete_selected),
+                             ("🗑 Xoá TẤT CẢ trong bảng", self.on_delete_profiles)),
+             None),
+            ("Nhóm:", (("📂 Chuyển nhóm profile đã chọn", self.on_move_group),),
+             lambda row: self._make_move_group_box(row)),
+        )
+        for r, (title, buttons, extra) in enumerate(groups):
+            ttk.Label(bot, text=title, foreground="#555").grid(row=r, column=0, sticky="w", padx=(0, 6), pady=2)
+            row = ttk.Frame(bot)
+            row.grid(row=r, column=1, sticky="w", pady=2)
+            for text, cmd in buttons:
+                ttk.Button(row, text=text, command=cmd).pack(side=tk.LEFT, padx=(0, 4))
+            if extra:
+                extra(row).pack(side=tk.LEFT, padx=(8, 0))
         self.profiles = {}          # profile_id -> {"id","name","port","state","order_id","slot"}
         self.groups = {}
 
-        fsel = ttk.LabelFrame(self, text="Đơn đang chọn")
+        fsel = ttk.LabelFrame(body, text="Đơn đang chọn")
         fsel.pack(fill=tk.X, **pad)
         big = ("Consolas", 18, "bold")
         self.sel_phone_var = tk.StringVar(value="—")
@@ -366,11 +417,20 @@ class OtpWindow(tk.Toplevel):
         ttk.Label(fsel, textvariable=self.sel_code_var, font=big, foreground="#0a7a0a", width=9).grid(
             row=0, column=4, sticky="w")
         ttk.Button(fsel, text="📋 Copy mã", command=lambda: self.on_copy("code")).grid(
-            row=0, column=5, padx=4, ipady=4)
+            row=0, column=5, padx=(4, 24), ipady=4)
+        # Profile gắn với đơn: chỉ hiện khi đơn đang chọn đã điền vào một profile.
+        self.sel_profile_var = tk.StringVar(value="")
+        self.sel_profile_widgets = (
+            (ttk.Label(fsel, text="Profile:"), {"row": 0, "column": 6, "sticky": "w", "padx": (0, 4)}),
+            (ttk.Label(fsel, textvariable=self.sel_profile_var, font=("Consolas", 12, "bold")),
+             {"row": 0, "column": 7, "sticky": "w"}),
+            (ttk.Button(fsel, text="📋 Copy tên profile", command=lambda: self.on_copy("profile")),
+             {"row": 0, "column": 8, "padx": 4, "ipady": 4}),
+        )
         ttk.Label(fsel, textvariable=self.sel_info_var, foreground="#555").grid(
-            row=1, column=0, columnspan=6, sticky="w", padx=8, pady=(0, 6))
+            row=1, column=0, columnspan=9, sticky="w", padx=8, pady=(0, 6))
 
-        f3 = ttk.LabelFrame(self, text="Đơn thuê số  (bấm vào ô Số hoặc Mã OTP để copy nhanh)")
+        f3 = ttk.LabelFrame(body, text="Đơn thuê số  (bấm vào ô Số hoặc Mã OTP để copy nhanh)")
         f3.pack(fill=tk.BOTH, expand=True, **pad)
         cols = ("phone_local", "phone", "code", "status", "remain", "cost", "profile", "id")
         heads = ("Số (điền Shopee)", "Số quốc tế", "Mã OTP", "Trạng thái", "Còn lại", "Giá", "Profile", "Mã đơn")
@@ -395,13 +455,14 @@ class OtpWindow(tk.Toplevel):
         self.menu.add_command(label="Copy số (bỏ 60)", command=lambda: self.on_copy("phone_local"))
         self.menu.add_command(label="Copy số quốc tế", command=lambda: self.on_copy("phone"))
         self.menu.add_command(label="Copy mã OTP", command=lambda: self.on_copy("code"))
+        self.menu.add_command(label="Copy tên profile", command=lambda: self.on_copy("profile"))
         self.menu.add_separator()
         self.menu.add_command(label="Xin mã mới", command=self.on_retry)
         self.menu.add_command(label="Hoàn tất đơn", command=self.on_finish)
         self.menu.add_command(label="Hủy đơn (hoàn tiền)", command=self.on_cancel)
         self.menu.add_command(label="Hủy TẤT CẢ số chưa có mã", command=self.on_cancel_all)
 
-        brow = ttk.Frame(self)
+        brow = ttk.Frame(body)
         brow.pack(fill=tk.X, padx=8)
         for text, cmd in (("Copy số", lambda: self.on_copy("phone_local")),
                           ("Copy mã", lambda: self.on_copy("code")),
@@ -412,7 +473,7 @@ class OtpWindow(tk.Toplevel):
                           ("Ẩn đơn đã đóng", self.on_clear_closed)):
             ttk.Button(brow, text=text, command=cmd).pack(side=tk.LEFT, padx=(0, 4), pady=2)
 
-        flog = ttk.LabelFrame(self, text="Nhật ký")
+        flog = ttk.LabelFrame(body, text="Nhật ký")
         flog.pack(fill=tk.X, **pad)
         self.log_box = ScrolledText(flog, height=7, wrap="word", font=("Consolas", 9), state="disabled")
         self.log_box.pack(fill=tk.X, padx=6, pady=6)
@@ -492,13 +553,24 @@ class OtpWindow(tk.Toplevel):
             self.sel_phone_var.set("—")
             self.sel_code_var.set("—")
             self.sel_info_var.set("Chọn một đơn trong bảng.")
+            self._show_sel_profile(None)
             return
         o = self.orders[ids[0]]
         self.sel_phone_var.set(o["phone_local"])
         self.sel_code_var.set(o.get("code") or "—")
+        self._show_sel_profile(o.get("profile"))
         extra = f" · đang chọn {len(ids)} đơn" if len(ids) > 1 else ""
         self.sel_info_var.set(f"+{o['phone']} · {STATUS_TEXT.get(o['status'], o['status'])} · "
                               f"{o.get('cost') or '?'} USD · đơn {ids[0]}{extra}")
+
+    def _show_sel_profile(self, name):
+        """Hiện tên profile + nút copy khi đơn đang chọn có profile, ẩn khi không có."""
+        self.sel_profile_var.set(name or "")
+        for widget, opts in self.sel_profile_widgets:
+            if name:
+                widget.grid(**opts)
+            else:
+                widget.grid_remove()
 
     def _select(self, oid):
         if self.tree.exists(oid):
@@ -874,6 +946,8 @@ class OtpWindow(tk.Toplevel):
                 self.log("Chưa chọn đơn nào để copy.")
             elif field == "code":
                 self.log("Đơn đang chọn chưa có mã OTP.")
+            elif field == "profile":
+                self.log("Đơn đang chọn chưa gắn với profile nào.")
             return
         self.clipboard_clear()
         self.clipboard_append("\n".join(values))
@@ -1000,6 +1074,32 @@ class OtpWindow(tk.Toplevel):
                 self.tree.selection_set(row)
             self.menu.tk_popup(event.x_root, event.y_root)
 
+    def _profile_popup(self, event):
+        """Menu chuột phải của bảng profile: thao tác trên các profile đang chọn."""
+        row = self.ptree.identify_row(event.y)
+        if not row:
+            return
+        if row not in self.ptree.selection():
+            self.ptree.selection_set(row)
+        count = len(self.ptree.selection())
+        menu = tk.Menu(self, tearoff=0)
+        menu.add_command(label=f"📱 Điền số ({count} profile)", command=self.on_fill_selected)
+        menu.add_command(label="🔢 Điền mã OTP", command=self.on_fill_otp)
+        menu.add_separator()
+        groups = tk.Menu(menu, tearoff=0)
+        for name in self.groups:
+            groups.add_command(label=name, command=lambda n=name: self.on_move_group(n))
+        menu.add_cascade(label="📂 Chuyển sang nhóm", menu=groups,
+                         state="normal" if self.groups else "disabled")
+        menu.add_command(label="📋 Copy tên profile", command=self.on_copy_profile_names)
+        menu.add_separator()
+        menu.add_command(label="🧹 Bỏ khỏi bảng (giữ profile)", command=self.on_clear_profiles)
+        menu.add_command(label=f"🗑 Xoá {count} profile khỏi GPM…", command=self.on_delete_selected)
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+
     # ------------------------------------------------------------- GPM
     def _show_groups(self, groups):
         self.groups = {g["name"]: g["id"] for g in groups}
@@ -1007,6 +1107,50 @@ class OtpWindow(tk.Toplevel):
         self.group_box["values"] = ["(không nhóm)"] + names
         default = next((n for n in names if "shop" in n.lower() and "malay" in n.lower()), None)
         self.group_var.set(default or "(không nhóm)")
+        self.move_group_box["values"] = names
+        if self.move_group_var.get() not in self.groups:
+            self.move_group_var.set("")
+
+    def _make_move_group_box(self, parent):
+        """Ô chọn nhóm đích, đặt cạnh nút 'Chuyển nhóm'."""
+        box = ttk.Frame(parent)
+        ttk.Label(box, text="sang nhóm:").pack(side=tk.LEFT, padx=(0, 4))
+        self.move_group_var = tk.StringVar()
+        self.move_group_box = ttk.Combobox(box, textvariable=self.move_group_var, width=24, state="readonly",
+                                           values=[])
+        self.move_group_box.pack(side=tk.LEFT)
+        return box
+
+    def on_move_group(self, name=None):
+        """Chuyển các profile đang chọn trong bảng sang nhóm GPM chọn ở ô bên cạnh."""
+        targets = [self.profiles[i] for i in self.ptree.selection() if i in self.profiles]
+        if not targets:
+            messagebox.showinfo("Chưa chọn", "Chọn profile cần chuyển nhóm trong bảng profile.", parent=self)
+            return
+        name = name or self.move_group_var.get()
+        group_id = self.groups.get(name)
+        if not group_id:
+            messagebox.showinfo("Chưa chọn nhóm", "Chọn nhóm đích ở ô bên cạnh nút 'Chuyển nhóm'.", parent=self)
+            return
+        self.log(f"Đang chuyển {len(targets)} profile sang nhóm '{name}'…")
+
+        def work():
+            client, moved, failed = GPMClient(), [], []
+            for p in targets:
+                try:
+                    client.move_to_group(p["id"], group_id)
+                    moved.append(p["name"])
+                except Exception as error:
+                    failed.append(f"{p['name']} ({error})")
+            return moved, failed
+
+        def done(result):
+            moved, failed = result
+            if moved:
+                self.log(f"Đã chuyển {len(moved)} profile sang nhóm '{name}': {', '.join(moved)}")
+            for item in failed:
+                self.log(f"Chuyển nhóm lỗi: {item}", "error")
+        self.run_bg(work, done, "Chuyển nhóm")
 
     @staticmethod
     def _parse_price(text):
@@ -1421,12 +1565,26 @@ class OtpWindow(tk.Toplevel):
             self.run_bg(lambda pid=p["id"]: shopee_signup.close_profile(pid), done, f"Đóng {p['name']}")
 
     def on_delete_profiles(self):
+        """Xoá mọi profile đang có trong bảng."""
         targets = list(self.profiles.values())
         if not targets:
+            self.log("Bảng profile đang trống, không có gì để xoá.")
             return
+        self._delete_profiles(targets, "tất cả")
+
+    def on_delete_selected(self):
+        """Xoá các profile đang chọn trong bảng."""
+        targets = [self.profiles[i] for i in self.ptree.selection() if i in self.profiles]
+        if not targets:
+            messagebox.showinfo("Chưa chọn", "Chọn profile cần xoá trong bảng profile.", parent=self)
+            return
+        self._delete_profiles(targets, "đã chọn")
+
+    def _delete_profiles(self, targets, what):
+        names = "\n".join(p["name"] for p in targets[:12]) + ("\n…" if len(targets) > 12 else "")
         if not messagebox.askyesno("Xoá profile",
-                                   f"Xoá vĩnh viễn {len(targets)} profile vừa tạo khỏi GPMLogin?\n\n"
-                                   + "\n".join(p["name"] for p in targets[:12]), parent=self):
+                                   f"Xoá VĨNH VIỄN {len(targets)} profile {what} khỏi GPMLogin?\n"
+                                   f"Không khôi phục được.\n\n{names}", icon="warning", parent=self):
             return
         self.log(f"Đang xoá {len(targets)} profile…")
         for p in targets:

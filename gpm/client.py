@@ -68,6 +68,13 @@ class GPMClient:
             body["raw_proxy"] = raw_proxy
         return self.post("profiles/create", body)
 
+    def update_profile(self, profile_id, **fields):
+        """Sửa một số trường của profile (vd group_id=...); trường không truyền giữ nguyên."""
+        return self.post(f"profiles/update/{quote(profile_id, safe='')}", fields)
+
+    def move_to_group(self, profile_id, group_id):
+        return self.update_profile(profile_id, group_id=group_id)
+
     def delete_profile(self, profile_id):
         self.get(f"profiles/delete/{quote(profile_id, safe='')}")
 
