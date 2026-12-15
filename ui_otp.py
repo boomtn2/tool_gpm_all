@@ -1901,6 +1901,8 @@ class OtpWindow(tk.Toplevel):
             except Exception as error:
                 msg = f"Điền lỗi: {error}"[:60]
                 self.events.put(("call", lambda _r: self._set_profile(pid, state=msg), None))
+                return
+            threading.Thread(target=self._watch_sms, args=(pid, pr["name"], pr["port"]), daemon=True).start()
 
         def work():
             threads = [threading.Thread(target=one, args=(pr,), daemon=True) for pr in targets]
@@ -1912,6 +1914,19 @@ class OtpWindow(tk.Toplevel):
             return len(threads)
         self.run_bg(work, lambda n: (self.log(f"Xong điền số cho {n} profile. Tự bấm NEXT và giải captcha ở từng cửa sổ."),
                                      self.on_refresh()), "Điền số")
+
+    def _watch_sms(self, pid, name, port):
+        """Sau khi người dùng bấm NEXT + giải captcha: tự bấm Other Methods → SMS (chạy nền)."""
+        def notify(text):
+            self.events.put(("call", lambda _r: self._set_profile(pid, state=text), None))
+        try:
+            chose = shopee_signup.choose_sms(port, notify)
+        except Exception as error:
+            msg = f"{name}: không tự chọn được SMS ({error})"[:160]
+            self.events.put(("call", lambda _r: self.log(msg), None))
+            return
+        if chose:
+            self.events.put(("call", lambda _r: self.log(f"{name}: đã tự chọn gửi mã qua SMS"), None))
 
     def on_fill_all(self):
         if not self.profiles:

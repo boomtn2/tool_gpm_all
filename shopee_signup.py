@@ -422,6 +422,47 @@ def fill_phone(port, phone_local, click_next=False, timeout=30):
         raise GPMError(f"Lỗi khi điền số: {error}") from error
 
 
+OTHER_METHODS_TEXT = re.compile(r"^\s*Other Methods\s*$", re.I)
+SMS_TEXT = re.compile(r"^\s*SMS\s*$", re.I)
+# Ô OTP chắc chắn (không gồm maxlength), dùng để biết đã sang bước nhập mã.
+OTP_READY = ", ".join(OTP_INPUTS[:4])
+
+
+def _visible(locator):
+    try:
+        return [b for b in locator.all() if b.is_visible()]
+    except Exception:
+        return []
+
+
+def choose_sms(port, notify=_noop, timeout=CAPTCHA_WAIT):
+    """Chờ người dùng bấm NEXT + giải captcha. Khi Shopee hiện popup "gửi mã qua WhatsApp"
+    thì bấm "Other Methods" rồi chọn "SMS". Trả True nếu đã chọn SMS, False nếu đã sang bước
+    nhập mã mà không cần chọn (hoặc hết giờ)."""
+    api = _playwright_api()
+    deadline = time.monotonic() + timeout
+    try:
+        with _session(port) as page:
+            while time.monotonic() < deadline:
+                sms = _visible(page.locator("button", has_text=SMS_TEXT))
+                if sms:
+                    sms[0].click()
+                    notify("✔ Đã chọn gửi mã qua SMS")
+                    return True
+                other = _visible(page.locator("button", has_text=OTHER_METHODS_TEXT))
+                if other:
+                    other[0].click()
+                    notify("Đã bấm Other Methods, đang chọn SMS…")
+                    time.sleep(1)
+                    continue
+                if _visible(page.locator(OTP_READY)):
+                    return False
+                time.sleep(1)
+    except api.Error as error:
+        raise GPMError(f"Lỗi khi chọn gửi mã qua SMS: {error}") from error
+    return False
+
+
 def fill_otp(port, code, timeout=60):
     """Đợi ô nhập OTP xuất hiện (sau khi người dùng giải captcha) rồi điền mã."""
     api = _playwright_api()
