@@ -22,21 +22,21 @@ from tkinter import ttk
 MODES = {"classic": "Cổ điển (sáng)", "dark": "Tối chuyên nghiệp"}
 
 # Bảng màu giao diện tối: xám trung tính + một màu nhấn xanh, kiểu ứng dụng doanh nghiệp.
-BG = "#0f1115"        # nền cửa sổ
-CARD = "#171a21"      # nền thẻ / nhóm
-FIELD = "#0f1115"     # nền ô nhập, bảng
-STRIPE = "#13161c"    # dòng chẵn/lẻ của bảng
-BORDER = "#2a2f3a"
-TEXT = "#e5e7eb"
-MUTED = "#9aa3b2"
-FAINT = "#6b7280"
-ACCENT = "#3b82f6"
-ACCENT_HOVER = "#2563eb"
-BTN = "#1f2430"
-BTN_HOVER = "#283041"
-SELECT = "#1e3a8a"
-GREEN = "#22c55e"
-RED = "#ef4444"
+BG = "#0b101a"        # nền cửa sổ
+CARD = "#141d2c"      # nền thẻ / nhóm
+FIELD = "#0e1521"     # nền ô nhập, bảng
+STRIPE = "#101927"    # dòng chẵn/lẻ của bảng
+BORDER = "#303e53"
+TEXT = "#f1f5fc"
+MUTED = "#b4c2d6"
+FAINT = "#909fb6"
+ACCENT = "#245bd6"
+ACCENT_HOVER = "#316be8"
+BTN = "#202d42"
+BTN_HOVER = "#30425e"
+SELECT = "#204780"
+GREEN = "#49d6a4"
+RED = "#ff818b"
 YELLOW = "#f59e0b"
 
 # Màu cố định trong code (viết cho nền sáng) -> màu tương ứng trên nền tối.
@@ -138,7 +138,7 @@ class Theme:
         s.configure("Card.TLabel", background=CARD, foreground=MUTED)          # nhãn tĩnh: xám
         s.configure("CardValue.TLabel", background=CARD, foreground=TEXT)     # giá trị (textvariable): trắng
         s.configure("Header.TFrame", background=BG)
-        s.configure("Header.TLabel", background=BG, foreground=TEXT, font=("Segoe UI Semibold", 13))
+        s.configure("Header.TLabel", background=BG, foreground=TEXT, font=("Segoe UI Semibold", 16))
         s.configure("Sub.TLabel", background=BG, foreground=FAINT, font=font)
         s.configure("Sub.Chip.TLabel", background=CARD, foreground=TEXT, font=semibold, padding=(10, 3),
                     relief="solid", borderwidth=1, bordercolor=BORDER)
@@ -155,7 +155,7 @@ class Theme:
 
         # Nút: phụ = viền mảnh trên nền thẻ, chính = xanh đặc, nguy hiểm = chữ đỏ, hover nền đỏ nhạt.
         s.configure("TButton", background=CARD, foreground=TEXT, bordercolor=BORDER, lightcolor=CARD,
-                    darkcolor=CARD, focusthickness=0, padding=(8, 3), font=font)
+                    darkcolor=CARD, focusthickness=0, padding=(9, 5), font=font)
         s.map("TButton", background=[("pressed", BTN_HOVER), ("active", BTN)],
               lightcolor=[("active", BTN)], darkcolor=[("active", BTN)],
               bordercolor=[("active", "#3b4252")], foreground=[("disabled", FAINT)])
@@ -164,6 +164,15 @@ class Theme:
         s.map("Accent.TButton", background=[("pressed", "#1d4ed8"), ("active", ACCENT_HOVER)],
               lightcolor=[("active", ACCENT_HOVER)], darkcolor=[("active", ACCENT_HOVER)],
               bordercolor=[("active", ACCENT_HOVER)])
+        # Thanh tab phẳng, không dùng viền sáng mặc định của clam.
+        s.configure("Nav.TFrame", background=BG)
+        for style, color in (("Nav.TButton", MUTED), ("Active.Nav.TButton", "#81b6ff")):
+            s.configure(style, background=BG, foreground=color, relief="flat", borderwidth=0,
+                        bordercolor=BG, lightcolor=BG, darkcolor=BG, focuscolor=ACCENT,
+                        focusthickness=1, padding=(14, 8), font=semibold)
+            states = [("pressed", BTN), ("active", CARD), ("!active", BG)]
+            s.map(style, background=states, lightcolor=states, darkcolor=states,
+                  bordercolor=states, foreground=[("active", TEXT), ("!active", color)])
         s.configure("Danger.TButton", foreground="#f87171")
         s.map("Danger.TButton", background=[("pressed", "#450a0a"), ("active", "#2a1215")],
               lightcolor=[("active", "#2a1215")], darkcolor=[("active", "#2a1215")],
@@ -187,15 +196,17 @@ class Theme:
 
         # Bảng: dòng cao, kẻ sọc nhẹ, tiêu đề cột chữ xám đậm, dòng chọn xanh đậm.
         s.configure("Treeview", background=FIELD, fieldbackground=FIELD, foreground=TEXT, bordercolor=BORDER,
-                    lightcolor=BORDER, darkcolor=BORDER, rowheight=26, font=font)
+                    lightcolor=BORDER, darkcolor=BORDER, rowheight=max(32, int(self.window.winfo_fpixels("22p"))), font=font)
         s.map("Treeview", background=[("selected", SELECT)], foreground=[("selected", "#ffffff")])
-        s.configure("Treeview.Heading", background=CARD, foreground=MUTED, bordercolor=BORDER,
-                    lightcolor=CARD, darkcolor=CARD, relief="flat", font=semibold, padding=(6, 5))
+        s.configure("Treeview.Heading", background=BTN, foreground=TEXT, bordercolor=BORDER,
+                    lightcolor=CARD, darkcolor=CARD, relief="flat", font=semibold, padding=(6, 8))
         s.map("Treeview.Heading", background=[("active", BTN)], foreground=[("active", TEXT)])
 
         s.configure("Vertical.TScrollbar", background=BTN, troughcolor=BG, bordercolor=BG, lightcolor=BTN,
                     darkcolor=BTN, arrowcolor=MUTED, gripcount=0, arrowsize=12)
         s.map("Vertical.TScrollbar", background=[("active", BTN_HOVER)])
+        s.configure("Horizontal.TScrollbar", **s.configure("Vertical.TScrollbar"))
+        s.map("Horizontal.TScrollbar", background=[("active", BTN_HOVER)])
 
     # ------------------------------------------------------------ widget tree
     def _walk(self, widget, in_card=False):
@@ -211,7 +222,7 @@ class Theme:
 
     def _style_ttk(self, widget, cls, in_card, dark):
         current = str(widget.cget("style")) if "style" in widget.keys() else ""
-        if current.startswith(("Header.", "Sub.", "Section.")):
+        if current.startswith(("Header.", "Sub.", "Section.", "Nav.")):
             return
         if cls in TEXT_CLASSES and "text" in widget.keys():
             original = self._original(widget, "text")
@@ -251,7 +262,7 @@ class Theme:
             dark_opts = {"bg": FIELD, "fg": TEXT, "insertbackground": TEXT, "selectbackground": SELECT,
                          "selectforeground": "#ffffff", "highlightthickness": 1, "highlightbackground": BORDER,
                          "highlightcolor": ACCENT, "relief": "flat"}
-        elif cls == "Canvas":
+        elif cls in {"Canvas", "Toplevel", "Tk"}:   # cửa sổ: lộ ra ở lề quanh thanh đầu / thanh tab
             dark_opts = {"bg": BG}
         elif cls == "Label":
             dark_opts = {"bg": CARD}
@@ -294,8 +305,13 @@ class Theme:
                 if ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(value),
                                                               ctypes.sizeof(value)) == 0:
                     break
-            # Ép vẽ lại thanh tiêu đề.
-            self.window.attributes("-alpha", 0.99)
-            self.window.after(30, lambda: self.window.attributes("-alpha", 1.0))
+            # Windows 11 hỗ trợ đặt trực tiếp màu thanh tiêu đề và đường viền.
+            if sys.getwindowsversion().build >= 22000:
+                for attr, color in ((34, BG), (35, BG), (36, TEXT)):
+                    rgb = int.from_bytes(bytes.fromhex(color[1:]), "little")
+                    value = ctypes.c_uint(rgb if dark else 0xffffffff)
+                    ctypes.windll.dwmapi.DwmSetWindowAttribute(
+                        hwnd, attr, ctypes.byref(value), ctypes.sizeof(value))
+            ctypes.windll.user32.SetWindowPos(hwnd, 0, 0, 0, 0, 0, 0x0037)
         except Exception:
             pass

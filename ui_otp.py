@@ -107,7 +107,7 @@ class OtpWindow(tk.Toplevel):
             netmode.set_proxy("system")
             self._proxy_startup_error = f"Proxy cho API đã lưu không dùng được ({error}), tạm theo Windows."
         self._update_title()
-        self.geometry("1040x900")
+        self.geometry(f"{min(1160, self.winfo_screenwidth()-48)}x{min(860, self.winfo_screenheight()-100)}")
         self.minsize(820, 520)
         self.standalone = standalone
 
@@ -122,7 +122,7 @@ class OtpWindow(tk.Toplevel):
         self.flow_rows_hidden = False
         self._last_log = ""
         self._build()
-        self.apply_ui_mode(self.settings.get("ui_mode", "classic"), save=False)
+        self.apply_ui_mode(self.settings.get("ui_mode", "dark"), save=False)
         if self._proxy_startup_error:
             self.log(self._proxy_startup_error, "error")
         elif netmode.proxy_label() and self.api_proxy_kind_var.get() != "system":
@@ -144,9 +144,12 @@ class OtpWindow(tk.Toplevel):
     # ------------------------------------------------------------------ UI
     def _make_scroll_body(self):
         """Khung chứa toàn bộ giao diện, cuộn dọc khi cửa sổ thấp hơn nội dung."""
+        self._min_content_width = 0
         canvas = tk.Canvas(self, highlightthickness=0, borderwidth=0)
         vsb = ttk.Scrollbar(self, orient=tk.VERTICAL, command=canvas.yview)
         canvas.configure(yscrollcommand=vsb.set)
+        hsb = ttk.Scrollbar(self, orient=tk.HORIZONTAL, command=canvas.xview)
+        canvas.configure(xscrollcommand=hsb.set)
         vsb.pack(side=tk.RIGHT, fill=tk.Y)
         canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         body = ttk.Frame(canvas)
@@ -155,11 +158,22 @@ class OtpWindow(tk.Toplevel):
         def relayout(_event=None):
             # Rộng theo canvas; cao = max(nội dung, canvas) để bảng đơn vẫn giãn khi cửa sổ lớn.
             width, height = canvas.winfo_width(), max(body.winfo_reqheight(), canvas.winfo_height())
+            # Treeview ghi nhớ độ rộng sau khi giãn, không dùng nó làm kích thước tối thiểu.
+            minimum = self._min_content_width
+            if minimum > width:
+                width = minimum
+                if not hsb.winfo_manager():
+                    hsb.pack(side=tk.BOTTOM, fill=tk.X, before=canvas)
+            elif hsb.winfo_manager():
+                hsb.pack_forget()
             canvas.itemconfigure(item, width=width, height=height)
             canvas.configure(scrollregion=(0, 0, width, height))
             if height <= canvas.winfo_height():
                 canvas.yview_moveto(0)
 
+        # Cập nhật cả khi nội dung đổi chiều cao nhưng canvas vẫn giữ kích thước cũ.
+        body.bind("<Map>", relayout)
+        self._relayout = relayout
         canvas.bind("<Configure>", relayout)
         body.bind("<Configure>", lambda e: self.after_idle(relayout))
 
@@ -222,6 +236,7 @@ class OtpWindow(tk.Toplevel):
                                   style="Section.Collapsed.TLabel" if sec["stash"] is not None else "Section.TLabel")
             if sec["stash"] is not None:
                 frame.configure(height=sec["head"].winfo_reqheight() + 8)
+        self.after_idle(self._relayout)
         if save:
             self.settings["collapsed"] = sorted(x["key"] for x in self.sections if x["stash"] is not None)
             if self.flow_rows_hidden:
@@ -233,6 +248,7 @@ class OtpWindow(tk.Toplevel):
 
     def _set_flow_rows(self, hide, save=True):
         """Thu gọn / mở các hàng tuỳ chọn luồng, link, từ khoá trong nhóm Đăng ký (chỉ giao diện tối)."""
+        self.after_idle(self._relayout)
         self.flow_rows_hidden = hide
         for row in self.flow_rows:
             if hide and row.winfo_manager():
@@ -282,6 +298,9 @@ class OtpWindow(tk.Toplevel):
 
     def apply_ui_mode(self, mode, save=True):
         """Đổi giữa giao diện cổ điển và tối hiện đại, lưu lựa chọn vào cài đặt."""
+        for widget, opts in self.content_layout:
+            widget.pack_forget()
+            widget.pack(**opts)
         self.theme.apply(mode)
         modern = self.theme.mode == "dark"
         self.ui_mode_var.set(ui_theme.MODES[self.theme.mode])
@@ -306,7 +325,7 @@ class OtpWindow(tk.Toplevel):
                 icon.pack_forget()
                 label.pack(**label._pack_opts)
         if modern:
-            collapsed = set(self.settings.get("collapsed", ["source", "net", "flow"]))
+            collapsed = set(self.settings.get("collapsed", ["flow"]))
             for sec in self.sections:
                 frame = sec["frame"]
                 frame.pack_configure(padx=12, pady=(8, 0))
@@ -362,20 +381,61 @@ class OtpWindow(tk.Toplevel):
         self.tree.tag_configure("closed", foreground=c("#888"))
         self.log_box.tag_configure("error", foreground=c("#c00"))
         self.net_status.configure(fg=c(self._net_color))
+        self._show_management(not modern)
+        self._show_page(self.current_page)
         if save:
             self.settings["ui_mode"] = self.theme.mode
             save_settings(self.settings)
 
+    def _show_management(self, expanded):
+        self.after_idle(self._relayout)
+        self.management_open = expanded
+        for widget in self.management_controls:
+            if expanded:
+                widget.grid()
+            else:
+                widget.grid_remove()
+        self.management_toggle.configure(text="Thu gọn" if expanded else "Quản lý profile…")
+        if self.theme.mode == "dark":
+            self.management_toggle.pack(side=tk.LEFT, padx=(12, 0))
+        else:
+            self.management_toggle.pack_forget()
+
+    def _show_page(self, page):
+        self.current_page = page
+        dark = self.theme.mode == "dark"
+        if dark:
+            self.nav.pack(fill=tk.X, padx=18, pady=(0, 6), before=self._scroll_canvas)
+        else:
+            self.nav.pack_forget()
+        for key, button in self.nav_buttons.items():
+            button.configure(style="Active.Nav.TButton" if key == page else "Nav.TButton")
+        for widget, opts in self.content_layout:
+            widget.pack_forget()
+            if dark and widget not in self.pages[page]:
+                continue
+            if dark:
+                opts = dict(opts, padx=18, pady=(8, 6))
+                if page == "profiles":
+                    opts.update(fill=tk.BOTH, expand=True)
+            widget.pack(**opts)
+        self.profile_table.pack_configure(fill=tk.BOTH if dark else tk.X, expand=dark)
+        self.ptree.pack_configure(fill=tk.BOTH if dark else tk.X)
+        # Dành đủ chỗ cho thanh thao tác theo tỉ lệ hiển thị của Windows.
+        base = {"profiles": 940, "orders": 1010, "settings": 1050, "log": 480}
+        self._min_content_width = round((base[page] if dark else 1080) * self.winfo_fpixels("1i") / 96)
+        self._scroll_canvas.xview_moveto(0)
+        self._scroll_canvas.yview_moveto(0)
+        self.after_idle(self._relayout)
+
     def _build(self):
         pad = {"padx": 8, "pady": 4}
-        body = self._make_scroll_body()
+
 
         # Thanh đầu: tên công cụ + chọn giao diện (cổ điển / tối hiện đại).
-        header = ttk.Frame(body, style="Header.TFrame")
-        header.pack(fill=tk.X, padx=10, pady=(8, 2))
+        header = ttk.Frame(self, style="Header.TFrame")
+        header.pack(fill=tk.X, padx=18, pady=(16, 12))
         ttk.Label(header, text="Shopee OTP Tool", style="Header.TLabel").pack(side=tk.LEFT)
-        ttk.Label(header, text="  thuê số · đăng ký trên profile GPM", style="Sub.TLabel").pack(
-            side=tk.LEFT, pady=(4, 0))
         self.ui_mode_var = tk.StringVar()
         mode_box = ttk.Combobox(header, textvariable=self.ui_mode_var, state="readonly", width=19,
                                 values=list(ui_theme.MODES.values()))
@@ -387,6 +447,15 @@ class OtpWindow(tk.Toplevel):
         self.chip_balance = ttk.Label(header, textvariable=self.balance_var_chip, style="Sub.Chip.TLabel")
         self.chip_net = ttk.Label(header, style="Sub.Chip.TLabel")
 
+        self.nav = ttk.Frame(self, style="Nav.TFrame")
+        self.current_page = "profiles"
+        self.nav_buttons = {}
+        for key, title in (("profiles", "Profile GPM"), ("orders", "Thuê số & đơn hàng"),
+                           ("settings", "Nguồn SIM & kết nối"), ("log", "Nhật ký")):
+            button = ttk.Button(self.nav, text=title, command=lambda k=key: self._show_page(k))
+            button.pack(side=tk.LEFT, padx=(0, 6))
+            self.nav_buttons[key] = button
+        body = self._make_scroll_body()
         f1 = self._section(body, "Nguồn sim", "🔑", "source",
                            lambda: f"{PROVIDERS[self.provider]['label']} · {self.balance_var.get()}")
         f1.pack(fill=tk.X, **pad)
@@ -509,6 +578,9 @@ class OtpWindow(tk.Toplevel):
         self.pcount_var = tk.IntVar(value=4)
         ttk.Spinbox(top, from_=1, to=12, textvariable=self.pcount_var, width=4,
                     command=self._update_proxy_info).pack(side=tk.LEFT, padx=(4, 10))
+        identity = top
+        top = ttk.Frame(fg)
+        top.pack(fill=tk.X, padx=6, pady=(4, 6))
         ttk.Label(top, text="Proxy:").pack(side=tk.LEFT)
         self.proxy_mode_var = tk.StringVar(value=self.settings.get("proxy_mode", "shared"))
         ttk.Radiobutton(top, text="Dùng chung", value="shared", variable=self.proxy_mode_var,
@@ -518,8 +590,8 @@ class OtpWindow(tk.Toplevel):
         self.proxy_var = tk.StringVar(value=self.settings.get("proxy", ""))
         self.proxy_entry = ttk.Entry(top, textvariable=self.proxy_var, width=26)
         self.proxy_entry.pack(side=tk.LEFT, padx=(0, 10))
-        self.create_btn = self._accent(ttk.Button(top, text="🆕 Tạo & mở profile", command=self.on_create_profiles))
-        self.create_btn.pack(side=tk.LEFT)
+        self.create_btn = self._accent(ttk.Button(identity, text="🆕 Tạo & mở profile", command=self.on_create_profiles))
+        self.create_btn.pack(side=tk.RIGHT)
 
         # Proxy riêng: mỗi dòng một proxy, dòng 1 cho profile 1, dòng 2 cho profile 2...
         self.proxy_frame = ttk.Frame(fg)
@@ -631,6 +703,9 @@ class OtpWindow(tk.Toplevel):
                 button.pack(side=tk.LEFT, padx=(0, 4))
             if extra:
                 extra(row).pack(side=tk.LEFT, padx=(8, 0))
+        self.management_controls = [w for w in bot.grid_slaves() if int(w.grid_info()["row"]) > 0]
+        self.management_toggle = ttk.Button(bot.grid_slaves(row=0, column=1)[0],
+                                            command=lambda: self._show_management(not self.management_open))
         self.profiles = {}          # profile_id -> {"id","name","port","state","order_id","slot"}
         self.groups = {}
 
@@ -715,6 +790,11 @@ class OtpWindow(tk.Toplevel):
         self.log_box.pack(side=tk.LEFT, fill=tk.X, expand=True)
         log_sb.pack(side=tk.LEFT, fill=tk.Y)
         self.log_box.tag_configure("error", foreground="#c00")
+
+        self.profile_table = mid
+        self.pages = {"profiles": (fg,), "orders": (f2, fsel, f3, brow),
+                      "settings": (f1, fnet_box), "log": (flog,)}
+        self.content_layout = [(w, self._pack_opts(w)) for w in body.pack_slaves()]
 
     # ------------------------------------------------------------ helpers
     def log(self, text, tag=None):
@@ -1512,6 +1592,7 @@ class OtpWindow(tk.Toplevel):
         return [line.strip() for line in self.proxy_text.get("1.0", "end").splitlines() if line.strip()]
 
     def _sync_proxy_mode(self):
+        self.after_idle(self._relayout)
         each = self.proxy_mode_var.get() == "each"
         self.proxy_entry.configure(state="disabled" if each else "normal")
         if each:
