@@ -348,7 +348,7 @@ class OtpWindow(tk.Toplevel):
         if modern:
             self.ptree.configure(displaycolumns=("name", "phone", "code", "ostatus", "remain", "state", "cost",
                                                  "port"), height=8)
-            widths = {"name": 170, "phone": 100, "code": 80, "ostatus": 100, "remain": 60, "state": 210,
+            widths = {"name": 170, "phone": 125, "code": 105, "ostatus": 100, "remain": 60, "state": 210,
                       "cost": 55, "port": 55}
             for col, head in (("phone", "Số"), ("state", "Trạng thái profile"), ("ostatus", "Đơn")):
                 self.ptree.heading(col, text=head)
@@ -359,6 +359,10 @@ class OtpWindow(tk.Toplevel):
                 self.ptree.heading(col, text=head)
         for col, width in widths.items():     # cột đã bị giãn ở giao diện kia: đặt lại độ rộng
             self.ptree.column(col, width=width)
+        for col in ("phone", "code"):         # tối: nút ⧉ ở đầu ô nên canh trái
+            self.ptree.column(col, anchor="w" if modern else "center")
+            self.ptree.heading(col, anchor="w" if modern else "center")
+        self.ptree.heading("name", anchor="w" if modern else "center")
         for chip in (self.chip_net, self.chip_balance):
             chip.pack_forget()
         if modern:
@@ -664,6 +668,8 @@ class OtpWindow(tk.Toplevel):
         self.ptree.configure(displaycolumns=pcols[:5])
         self.ptree.bind("<<TreeviewSelect>>", lambda e: self._on_profile_select(), add="+")
         self.ptree.bind("<ButtonRelease-1>", self._on_profile_cell_click, add="+")
+        self.ptree.bind("<Motion>", self._on_profile_hover, add="+")
+        self.ptree.bind("<Leave>", lambda e: self.ptree.configure(cursor=""), add="+")
         psb = ttk.Scrollbar(mid, orient=tk.VERTICAL, command=self.ptree.yview)
         self.ptree.configure(yscrollcommand=psb.set)
         self.ptree.pack(side=tk.LEFT, fill=tk.X, expand=True)
@@ -679,6 +685,11 @@ class OtpWindow(tk.Toplevel):
                        ("📱 Điền số profile đã chọn", self.on_fill_selected),
                        ("🔢 Điền mã OTP", self.on_fill_otp)),
              lambda row: ttk.Checkbutton(row, text="Tự điền OTP khi có mã", variable=self.autofill_var)),
+            ("Copy:", (("📋 Copy SĐT", lambda: self.on_copy_profile_field("phone_local")),
+                       ("📋 Copy OTP", lambda: self.on_copy_profile_field("code")),
+                       ("📋 Copy profile", self.on_copy_profile_names)),
+             lambda row: ttk.Label(row, text="áp dụng cho profile đang chọn (Ctrl/Shift để chọn nhiều)",
+                                   foreground="#777")),
             ("Bảng:", (("↻ Nạp profile đang mở", self.on_load_running),
                        ("▦ Xếp lại cửa sổ", self.on_arrange),
                        ("📋 Copy tên profile", self.on_copy_profile_names),
@@ -703,7 +714,8 @@ class OtpWindow(tk.Toplevel):
                 button.pack(side=tk.LEFT, padx=(0, 4))
             if extra:
                 extra(row).pack(side=tk.LEFT, padx=(8, 0))
-        self.management_controls = [w for w in bot.grid_slaves() if int(w.grid_info()["row"]) > 0]
+        # Hàng "Điền" và "Copy" luôn hiện; các hàng quản lý còn lại thu gọn được ở giao diện tối.
+        self.management_controls = [w for w in bot.grid_slaves() if int(w.grid_info()["row"]) > 1]
         self.management_toggle = ttk.Button(bot.grid_slaves(row=0, column=1)[0],
                                             command=lambda: self._show_management(not self.management_open))
         self.profiles = {}          # profile_id -> {"id","name","port","state","order_id","slot"}
@@ -1425,6 +1437,8 @@ class OtpWindow(tk.Toplevel):
         self.theme.style_menu(groups)
         menu.add_cascade(label=self._status("📂 Chuyển sang nhóm"), menu=groups,
                          state="normal" if self.groups else "disabled")
+        menu.add_command(label=self._status("📋 Copy SĐT"), command=lambda: self.on_copy_profile_field("phone_local"))
+        menu.add_command(label=self._status("📋 Copy OTP"), command=lambda: self.on_copy_profile_field("code"))
         menu.add_command(label=self._status("📋 Copy tên profile"), command=self.on_copy_profile_names)
         menu.add_separator()
         menu.add_command(label=self._status("🧹 Bỏ khỏi bảng (giữ profile)"), command=self.on_clear_profiles)
@@ -1541,8 +1555,9 @@ class OtpWindow(tk.Toplevel):
         pr = self.profiles[pid]
         order = self.orders.get(pr.get("order_id") or "", {})
         status = order.get("status")
-        values = (pr["name"], pr.get("port") or "", self._status(pr.get("state", "")),
-                  order.get("phone_local", ""), order.get("code") or "",
+        icon = self._copy_icon if self.theme.mode == "dark" else lambda v: v
+        values = (icon(pr["name"]), pr.get("port") or "", self._status(pr.get("state", "")),
+                  icon(order.get("phone_local", "")), icon(order.get("code") or ""),
                   self._status(STATUS_TEXT.get(status, status or "")), self._remain_text(order) if order else "",
                   self._cost_text(order) if order else "")
         tags = ("ok",) if status == "ok" else ("closed",) if status in CLOSED else ()
@@ -1563,22 +1578,45 @@ class OtpWindow(tk.Toplevel):
             self.tree.selection_set(oid)
             self.tree.see(oid)
 
-    def _on_profile_cell_click(self, event):
-        """Giao diện tối: bấm ô Số / Mã OTP trong bảng gộp để copy nhanh."""
-        if self.theme.mode != "dark" or getattr(self.ptree, "_drag_state", {}).get("dragged") or event.state & 0x0005:
-            return
-        if self.ptree.identify_region(event.x, event.y) != "cell":
-            return
-        index = int(self.ptree.identify_column(event.x)[1:]) - 1
+    COPY_ICON = "⧉"
+    COPY_COLUMNS = {"name": "tên profile", "phone": "SĐT", "code": "mã OTP"}
+
+    def _copy_icon(self, value):
+        """Ô có nút copy (giao diện tối): biểu tượng ⧉ đứng đầu ô, bấm vào để copy giá trị."""
+        return f"{self.COPY_ICON}   {value}" if value else ""
+
+    def _profile_copy_target(self, event):
+        """(nhãn, giá trị) nếu chuột đang ở nút ⧉ của ô Profile / Số / Mã OTP, ngược lại None."""
+        if self.theme.mode != "dark" or self.ptree.identify_region(event.x, event.y) != "cell":
+            return None
+        col_id = self.ptree.identify_column(event.x)
         shown = self.ptree["displaycolumns"]
+        index = int(col_id[1:]) - 1
         column = shown[index] if index < len(shown) else None
-        field = {"phone": "phone_local", "code": "code"}.get(column)
         row = self.ptree.identify_row(event.y)
-        order = self.orders.get(self.profiles.get(row, {}).get("order_id") or "")
-        if field and order and order.get(field):
+        if column not in self.COPY_COLUMNS or row not in self.profiles:
+            return None
+        box = self.ptree.bbox(row, col_id)
+        if not box or event.x - box[0] > 28:          # chỉ vùng biểu tượng ở đầu ô
+            return None
+        pr = self.profiles[row]
+        order = self.orders.get(pr.get("order_id") or "", {})
+        value = pr["name"] if column == "name" else order.get({"phone": "phone_local", "code": "code"}[column])
+        return (self.COPY_COLUMNS[column], str(value)) if value else None
+
+    def _on_profile_hover(self, event):
+        self.ptree.configure(cursor="hand2" if self._profile_copy_target(event) else "")
+
+    def _on_profile_cell_click(self, event):
+        """Giao diện tối: bấm nút ⧉ trong ô Profile / Số / Mã OTP để copy."""
+        if getattr(self.ptree, "_drag_state", {}).get("dragged") or event.state & 0x0005:
+            return
+        target = self._profile_copy_target(event)
+        if target:
+            label, value = target
             self.clipboard_clear()
-            self.clipboard_append(order[field])
-            self.log(f"Đã copy: {order[field]}")
+            self.clipboard_append(value)
+            self.log(f"Đã copy {label}: {value}")
 
     def _set_profile(self, pid, **changes):
         if pid in self.profiles:
@@ -1974,6 +2012,25 @@ class OtpWindow(tk.Toplevel):
         self.clipboard_clear()
         self.clipboard_append("\n".join(names))
         self.log(f"Đã copy {len(names)} tên profile: {', '.join(names)}")
+
+    def on_copy_profile_field(self, field):
+        """Copy SĐT (phone_local) hoặc mã OTP (code) của các profile đang chọn, mỗi giá trị 1 dòng."""
+        label = {"phone_local": "SĐT", "code": "mã OTP"}[field]
+        ids = [i for i in self.ptree.selection() if i in self.profiles]
+        if not ids:
+            messagebox.showinfo("Chưa chọn", f"Chọn profile trong bảng để copy {label}.", parent=self)
+            return
+        values, missing = [], []
+        for pid in ids:
+            order = self.orders.get(self.profiles[pid].get("order_id") or "", {})
+            (values.append(str(order[field])) if order.get(field) else missing.append(self.profiles[pid]["name"]))
+        if missing:
+            self.log(f"{len(missing)} profile chưa có {label}: {', '.join(missing)}")
+        if not values:
+            return
+        self.clipboard_clear()
+        self.clipboard_append("\n".join(values))
+        self.log(f"Đã copy {len(values)} {label}: {', '.join(values)}")
 
     def on_clear_profiles(self):
         """Chỉ bỏ dòng khỏi bảng: không đóng, không xoá profile trong GPMLogin."""
