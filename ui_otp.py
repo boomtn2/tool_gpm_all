@@ -17,7 +17,6 @@ import traceback
 from datetime import datetime, timedelta, timezone
 import tkinter as tk
 from tkinter import messagebox, ttk
-from tkinter.scrolledtext import ScrolledText
 
 from otp_5totp import KEY_FILE, MALAYSIA, SHOPEE, FiveTotpClient, FiveTotpError
 from otp_2ndline import KEY_FILE as SECONDLINE_KEY_FILE, SERVERS as SECONDLINE_SERVERS, SecondLineClient, \
@@ -35,6 +34,7 @@ import netmode
 from gpm.client import GPMClient, GPMError
 from gpm.gpm_profile import place_window, running_profile_ports
 import shopee_signup
+import ui_theme
 
 # Các hàm gpm in thông báo tiếng Việt bằng print(); console Windows mặc định (cp1252) không in được
 # nên print() ném UnicodeEncodeError giữa chừng. Chuyển sang UTF-8, ký tự lỗi thì thay thế.
@@ -115,7 +115,14 @@ class OtpWindow(tk.Toplevel):
         self.events = queue.Queue()
         self.closed = False
 
+        self.theme = ui_theme.Theme(self)
+        self.sections = []          # (LabelFrame, tiêu đề cổ điển, tiêu đề hiện đại)
+        self.hints = []             # (nhãn chú thích, biểu tượng ⓘ thay thế ở giao diện tối)
+        self.balance_var_chip = tk.StringVar(value="Số dư: —")
+        self.flow_rows_hidden = False
+        self._last_log = ""
         self._build()
+        self.apply_ui_mode(self.settings.get("ui_mode", "classic"), save=False)
         if self._proxy_startup_error:
             self.log(self._proxy_startup_error, "error")
         elif netmode.proxy_label() and self.api_proxy_kind_var.get() != "system":
@@ -169,11 +176,219 @@ class OtpWindow(tk.Toplevel):
         self._scroll_canvas = canvas
         return body
 
+    def _section(self, parent, title, icon, key=None, summary=None):
+        """LabelFrame của một nhóm chức năng; giao diện hiện đại thêm biểu tượng vào tiêu đề.
+        Có `key` thì ở giao diện tối bấm tiêu đề để thu gọn / mở rộng; `summary()` hiện cạnh tiêu đề khi thu gọn."""
+        frame = ttk.LabelFrame(parent, text=title)
+        name, _, note = title.partition("  (")      # phần trong ngoặc -> chú thích khi rê chuột
+        self.sections.append({"frame": frame, "title": title, "fancy": name, "note": note.rstrip(")"),
+                              "key": key, "summary": summary, "head": None, "stash": None})
+        return frame
+
+    @staticmethod
+    def _pack_opts(widget):
+        return {("in_" if k == "in" else k): v for k, v in widget.pack_info().items()}
+
+    def _section_text(self, sec):
+        if not sec["key"]:
+            return sec["fancy"]
+        if sec["stash"] is None:
+            return f"▾  {sec['fancy']}"
+        extra = ui_theme.clean_text(sec["summary"]()) if sec["summary"] else ""
+        return f"▸  {sec['fancy']}" + (f"   —   {extra}" if extra else "")
+
+    def _set_collapsed(self, sec, collapse, save=True):
+        """Thu gọn (ẩn mọi widget con, chỉ còn tiêu đề) hoặc mở rộng một nhóm."""
+        frame = sec["frame"]
+        if collapse and sec["stash"] is None:
+            stash = [(w, "pack", self._pack_opts(w)) for w in frame.pack_slaves()]
+            stash += [(w, "grid", {("in_" if k == "in" else k): v for k, v in w.grid_info().items()})
+                      for w in frame.grid_slaves()]
+            for w, manager, _ in stash:
+                w.pack_forget() if manager == "pack" else w.grid_forget()
+            sec["stash"] = stash
+            # Khung rỗng không tự co lại: ép chiều cao nhỏ, bỏ viền để chỉ còn dòng tiêu đề.
+            head = sec["head"]
+            frame.configure(style="Collapsed.TLabelframe",
+                            height=(head.winfo_reqheight() + 8) if head is not None else 1)
+        elif not collapse and sec["stash"] is not None:
+            for w, manager, opts in sec["stash"]:
+                w.pack(**opts) if manager == "pack" else w.grid(**opts)
+            sec["stash"] = None
+            frame.configure(height=0, style="")
+            self._update_selected()
+        if sec["head"] is not None:
+            sec["head"].configure(text=self._section_text(sec),
+                                  style="Section.Collapsed.TLabel" if sec["stash"] is not None else "Section.TLabel")
+            if sec["stash"] is not None:
+                frame.configure(height=sec["head"].winfo_reqheight() + 8)
+        if save:
+            self.settings["collapsed"] = sorted(x["key"] for x in self.sections if x["stash"] is not None)
+            if self.flow_rows_hidden:
+                self.settings["collapsed"].append("flow")
+            save_settings(self.settings)
+
+    def _is_collapsed(self, key):
+        return any(sec["key"] == key and sec["stash"] is not None for sec in self.sections)
+
+    def _set_flow_rows(self, hide, save=True):
+        """Thu gọn / mở các hàng tuỳ chọn luồng, link, từ khoá trong nhóm Đăng ký (chỉ giao diện tối)."""
+        self.flow_rows_hidden = hide
+        for row in self.flow_rows:
+            if hide and row.winfo_manager():
+                row._pack_opts = self._pack_opts(row)
+                row.pack_forget()
+            elif not hide and not row.winfo_manager() and hasattr(row, "_pack_opts"):
+                row.pack(**dict(row._pack_opts, before=self.ptree.master))
+        self.flow_toggle.configure(text=("▸  Tuỳ chọn luồng vào trang đăng ký, link, từ khoá Google…" if hide
+                                         else "▾  Ẩn tuỳ chọn luồng / link / từ khoá"))
+        if save:
+            collapsed = [k for k in self.settings.get("collapsed", []) if k != "flow"]
+            self.settings["collapsed"] = collapsed + (["flow"] if hide else [])
+            save_settings(self.settings)
+
+    def _hint(self, label, row):
+        """Dòng chú thích: giao diện tối ẩn đi, thay bằng biểu tượng ⓘ cuối hàng `row` (rê chuột để xem)."""
+        icon = ttk.Label(row, text="ⓘ", foreground="#06c", cursor="question_arrow")
+        ui_theme.Tooltip(icon, lambda: label.cget("text"), self.theme)
+        self.hints.append((label, icon))
+        return label
+
+    NET_CHIP = {"#080": "● Đã kết nối", "#c00": "● Lỗi kết nối", "#06c": "● Đang kiểm tra", "#666": "● Chưa kết nối"}
+
+    def _update_net_chip(self):
+        if hasattr(self, "chip_net"):
+            text = self.NET_CHIP.get(self._net_color, "● Cảnh báo")
+            self.chip_net.configure(text=text, foreground=self.theme.color(self._net_color)
+                                    if self.theme.mode == "dark" else "")
+
+    def _status(self, text):
+        """Chữ trạng thái hiển thị: giao diện tối bỏ emoji cho gọn, màu do tag của bảng thể hiện."""
+        return ui_theme.clean_text(text) if self.theme.mode == "dark" and text else text
+
+    def _restripe(self, tree):
+        """Giao diện tối: tô sọc dòng chẵn / lẻ (giữ các tag trạng thái khác)."""
+        dark = self.theme.mode == "dark"
+        for i, item in enumerate(tree.get_children()):
+            tags = [t for t in tree.item(item, "tags") if t != "odd"]
+            if dark and i % 2:
+                tags.append("odd")
+            tree.item(item, tags=tags)
+
+    def _accent(self, button):
+        """Đánh dấu nút chính (giao diện tối tô màu nhấn)."""
+        self.theme.accent_buttons.add(button)
+        return button
+
+    def apply_ui_mode(self, mode, save=True):
+        """Đổi giữa giao diện cổ điển và tối hiện đại, lưu lựa chọn vào cài đặt."""
+        self.theme.apply(mode)
+        modern = self.theme.mode == "dark"
+        self.ui_mode_var.set(ui_theme.MODES[self.theme.mode])
+        if not modern:      # cổ điển: mở hết, bỏ tiêu đề bấm được, hiện lại các hàng tuỳ chọn
+            for sec in self.sections:
+                self._set_collapsed(sec, False, save=False)
+                sec["frame"].configure(labelwidget="", text=sec["title"])
+                sec["frame"].pack_configure(padx=8, pady=4)
+            self._set_flow_rows(False, save=False)
+            self.flow_toggle.pack_forget()
+        for label, icon in self.hints:
+            if modern and label.winfo_manager():
+                info = label.pack_info()
+                label._pack_opts = {("in_" if k == "in" else k): v for k, v in info.items()}
+                siblings = label.master.pack_slaves()
+                after = siblings[siblings.index(label) + 1:]
+                if after:   # nhớ vị trí để hiện lại đúng chỗ
+                    label._pack_opts["before"] = after[0]
+                label.pack_forget()
+                icon.pack(side=tk.LEFT, padx=(6, 0))
+            elif not modern and not label.winfo_manager():
+                icon.pack_forget()
+                label.pack(**label._pack_opts)
+        if modern:
+            collapsed = set(self.settings.get("collapsed", ["source", "net", "flow"]))
+            for sec in self.sections:
+                frame = sec["frame"]
+                frame.pack_configure(padx=12, pady=(8, 0))
+                if sec["head"] is None:
+                    sec["head"] = ttk.Label(frame, style="Section.TLabel", cursor="hand2" if sec["key"] else "")
+                    if sec["key"]:
+                        sec["head"].bind("<Button-1>", lambda e, x=sec: self._set_collapsed(x, x["stash"] is None))
+                    if sec["note"]:
+                        ui_theme.Tooltip(sec["head"], lambda x=sec: x["note"][:1].upper() + x["note"][1:],
+                                         self.theme)
+                frame.configure(labelwidget=sec["head"])
+                if sec["key"]:
+                    self._set_collapsed(sec, sec["key"] in collapsed, save=False)
+                else:
+                    sec["head"].configure(text=self._section_text(sec))
+            if not self.flow_toggle.winfo_manager():
+                self.flow_toggle.pack(anchor="w", padx=8, pady=(0, 2), before=self.flow_rows[0])
+            self._set_flow_rows("flow" in collapsed, save=False)
+        # Bảng profile: giao diện tối gộp thêm thông tin đơn thuê số (số, OTP, trạng thái đơn, còn lại, giá).
+        if modern:
+            self.ptree.configure(displaycolumns=("name", "phone", "code", "ostatus", "remain", "state", "cost",
+                                                 "port"), height=8)
+            widths = {"name": 170, "phone": 100, "code": 80, "ostatus": 100, "remain": 60, "state": 210,
+                      "cost": 55, "port": 55}
+            for col, head in (("phone", "Số"), ("state", "Trạng thái profile"), ("ostatus", "Đơn")):
+                self.ptree.heading(col, text=head)
+        else:
+            self.ptree.configure(displaycolumns=("name", "port", "state", "phone", "code"), height=5)
+            widths = {"name": 160, "port": 60, "state": 220, "phone": 120, "code": 90}
+            for col, head in (("phone", "Số đã điền"), ("state", "Trạng thái")):
+                self.ptree.heading(col, text=head)
+        for col, width in widths.items():     # cột đã bị giãn ở giao diện kia: đặt lại độ rộng
+            self.ptree.column(col, width=width)
+        for chip in (self.chip_net, self.chip_balance):
+            chip.pack_forget()
+        if modern:
+            self.chip_net.pack(side=tk.RIGHT, padx=(0, 16))
+            self.chip_balance.pack(side=tk.RIGHT, padx=(0, 8))
+            self._update_net_chip()
+        c = self.theme.color
+        for tree in (self.tree, self.ptree):
+            classic_tree = not modern and tree is self.ptree     # bảng profile cổ điển: không tô màu
+            tree.tag_configure("ok", background="" if modern or classic_tree else "#e3f7e3",
+                               foreground=ui_theme.GREEN if modern else "")
+            tree.tag_configure("closed", foreground="" if classic_tree else c("#888"))
+            tree.tag_configure("odd", background=ui_theme.STRIPE if modern else "")
+        for oid in self.orders:
+            self._render(oid)
+        for pid in self.profiles:
+            self._render_profile(pid)
+        self._restripe(self.ptree)
+        self._restripe(self.tree)
+        self.tree.tag_configure("closed", foreground=c("#888"))
+        self.log_box.tag_configure("error", foreground=c("#c00"))
+        self.net_status.configure(fg=c(self._net_color))
+        if save:
+            self.settings["ui_mode"] = self.theme.mode
+            save_settings(self.settings)
+
     def _build(self):
         pad = {"padx": 8, "pady": 4}
         body = self._make_scroll_body()
 
-        f1 = ttk.LabelFrame(body, text="Nguồn sim")
+        # Thanh đầu: tên công cụ + chọn giao diện (cổ điển / tối hiện đại).
+        header = ttk.Frame(body, style="Header.TFrame")
+        header.pack(fill=tk.X, padx=10, pady=(8, 2))
+        ttk.Label(header, text="Shopee OTP Tool", style="Header.TLabel").pack(side=tk.LEFT)
+        ttk.Label(header, text="  thuê số · đăng ký trên profile GPM", style="Sub.TLabel").pack(
+            side=tk.LEFT, pady=(4, 0))
+        self.ui_mode_var = tk.StringVar()
+        mode_box = ttk.Combobox(header, textvariable=self.ui_mode_var, state="readonly", width=19,
+                                values=list(ui_theme.MODES.values()))
+        mode_box.pack(side=tk.RIGHT)
+        mode_box.bind("<<ComboboxSelected>>", lambda e: self.apply_ui_mode(
+            next(k for k, v in ui_theme.MODES.items() if v == self.ui_mode_var.get())))
+        ttk.Label(header, text="Giao diện:", style="Sub.TLabel").pack(side=tk.RIGHT, padx=(0, 6))
+        # Giao diện tối: thẻ trạng thái (số dư, kết nối) trên thanh đầu, luôn nhìn thấy.
+        self.chip_balance = ttk.Label(header, textvariable=self.balance_var_chip, style="Sub.Chip.TLabel")
+        self.chip_net = ttk.Label(header, style="Sub.Chip.TLabel")
+
+        f1 = self._section(body, "Nguồn sim", "🔑", "source",
+                           lambda: f"{PROVIDERS[self.provider]['label']} · {self.balance_var.get()}")
         f1.pack(fill=tk.X, **pad)
         ttk.Label(f1, text="Nguồn:").pack(side=tk.LEFT, padx=(6, 4), pady=6)
         self.provider_var = tk.StringVar(value=PROVIDERS[self.provider]["label"])
@@ -196,12 +411,15 @@ class OtpWindow(tk.Toplevel):
         ttk.Checkbutton(f1, text="Hiện", variable=self.show_key,
                         command=lambda: self.key_entry.configure(show="" if self.show_key.get() else "•")
                         ).pack(side=tk.LEFT, padx=4)
-        ttk.Button(f1, text="Kết nối", command=self.on_connect).pack(side=tk.LEFT, padx=2)
+        self._accent(ttk.Button(f1, text="Kết nối", command=self.on_connect)).pack(side=tk.LEFT, padx=2)
         ttk.Button(f1, text="Lưu key", command=self.on_save_key).pack(side=tk.LEFT, padx=2)
         self.balance_var = tk.StringVar(value="Số dư: —")
+        self.balance_var.trace_add("write", lambda *_: self.balance_var_chip.set(
+            f"{PROVIDERS[self.provider]['label']}  ·  {self.balance_var.get()}"))
         ttk.Label(f1, textvariable=self.balance_var, font=("Segoe UI", 10, "bold")).pack(side=tk.RIGHT, padx=8)
 
-        fnet_box = ttk.LabelFrame(body, text="Kết nối mạng tới API thuê số")
+        fnet_box = self._section(body, "Kết nối mạng tới API thuê số", "🌐", "net",
+                                 lambda: self.net_status_var.get())
         fnet_box.pack(fill=tk.X, **pad)
         fnet = ttk.Frame(fnet_box)
         fnet.pack(fill=tk.X)
@@ -223,7 +441,8 @@ class OtpWindow(tk.Toplevel):
         self.api_proxy_entry.pack(side=tk.LEFT, padx=(0, 4))
         self.api_proxy_entry.bind("<Return>", lambda e: self.on_api_proxy())
         ttk.Button(prow, text="✔ Áp dụng proxy", command=self.on_api_proxy).pack(side=tk.LEFT, padx=(0, 6))
-        ttk.Label(prow, text="host:port hoặc host:port:user:pass", foreground="#777").pack(side=tk.LEFT)
+        self._hint(ttk.Label(prow, text="host:port hoặc host:port:user:pass", foreground="#777"), prow).pack(
+            side=tk.LEFT)
         self._sync_api_proxy_widgets(apply=False)
         ttk.Label(fnet, text="Gọi API qua:").pack(side=tk.LEFT, padx=(6, 4), pady=4)
         self.net_mode_var = tk.StringVar(value=netmode.get_mode())
@@ -232,11 +451,13 @@ class OtpWindow(tk.Toplevel):
                             command=self.on_net_mode).pack(side=tk.LEFT, padx=(0, 6))
         ttk.Button(fnet, text="🔌 Kiểm tra kết nối", command=self.on_net_check).pack(side=tk.LEFT, padx=(6, 8))
         self.net_status_var = tk.StringVar(value="⚪ Chưa kết nối")
+        self._net_color = "#666"
         self.net_status = tk.Label(fnet, textvariable=self.net_status_var, anchor="w", fg="#666",
                                    font=("Segoe UI", 9, "bold"))
         self.net_status.pack(side=tk.LEFT, fill=tk.X, expand=True)
 
-        f2 = ttk.LabelFrame(body, text="Thuê số Shopee")
+        f2 = self._section(body, "Thuê số Shopee", "📱", "rent",
+                           lambda: f"{self.country_name} · {self.price_var.get()}")
         f2.pack(fill=tk.X, **pad)
         crow = ttk.Frame(f2)
         crow.grid(row=0, column=0, columnspan=6, sticky="w", padx=6, pady=(6, 2))
@@ -263,7 +484,7 @@ class OtpWindow(tk.Toplevel):
         ttk.Label(prow, text="Số lượng:").pack(side=tk.LEFT)
         self.qty_var = tk.IntVar(value=1)
         ttk.Spinbox(prow, from_=1, to=20, textvariable=self.qty_var, width=5).pack(side=tk.LEFT, padx=(4, 0))
-        self.rent_btn = ttk.Button(prow, text="📱 Thuê số", command=self.on_rent)
+        self.rent_btn = self._accent(ttk.Button(prow, text="📱 Thuê số", command=self.on_rent))
         self.rent_btn.pack(side=tk.LEFT, padx=(16, 4))
         ttk.Button(prow, text="↻ Làm mới", command=self.on_refresh).pack(side=tk.LEFT, padx=4)
         self.range_var = tk.StringVar(value="Để trống min/max = không giới hạn (max trống: lấy mức rẻ nhất có thể). "
@@ -273,7 +494,7 @@ class OtpWindow(tk.Toplevel):
         for var in (self.min_price_var, self.max_price_var):
             var.trace_add("write", lambda *_: self._update_range_info())
 
-        fg = ttk.LabelFrame(body, text="Đăng ký Shopee trên profile GPM  (captcha bạn tự giải trong trình duyệt)")
+        fg = self._section(body, "Đăng ký Shopee trên profile GPM  (captcha bạn tự giải trong trình duyệt)", "🧩")
         fg.pack(fill=tk.X, **pad)
         top = ttk.Frame(fg)
         top.pack(fill=tk.X, padx=6, pady=(4, 2))
@@ -297,7 +518,7 @@ class OtpWindow(tk.Toplevel):
         self.proxy_var = tk.StringVar(value=self.settings.get("proxy", ""))
         self.proxy_entry = ttk.Entry(top, textvariable=self.proxy_var, width=26)
         self.proxy_entry.pack(side=tk.LEFT, padx=(0, 10))
-        self.create_btn = ttk.Button(top, text="🆕 Tạo & mở profile", command=self.on_create_profiles)
+        self.create_btn = self._accent(ttk.Button(top, text="🆕 Tạo & mở profile", command=self.on_create_profiles))
         self.create_btn.pack(side=tk.LEFT)
 
         # Proxy riêng: mỗi dòng một proxy, dòng 1 cho profile 1, dòng 2 cho profile 2...
@@ -336,8 +557,8 @@ class OtpWindow(tk.Toplevel):
         ttk.Entry(link_row, textvariable=self.link_var, width=78).pack(side=tk.LEFT, padx=(4, 4), fill=tk.X, expand=True)
         ttk.Button(link_row, text="↺ Mặc định", command=lambda: self.link_var.set(shopee_signup.SIGNUP_URL)).pack(
             side=tk.LEFT)
-        ttk.Label(fg, text="Luồng Google sẽ bấm kết quả cùng tên miền với link này (vd shopee.com.my).",
-                  foreground="#555").pack(anchor="w", padx=8)
+        self._hint(ttk.Label(fg, text="Luồng Google sẽ bấm kết quả cùng tên miền với link này (vd shopee.com.my).",
+                             foreground="#555"), link_row).pack(anchor="w", padx=8)
 
         steps = ttk.Frame(fg)
         steps.pack(fill=tk.X, padx=6, pady=(0, 4))
@@ -347,15 +568,19 @@ class OtpWindow(tk.Toplevel):
         for text, step in (("① Tìm Google", "google"), ("② Vào Shopee", "shopee"),
                            ("③ Bấm Sign Up", "signup"), ("⇢ Vào thẳng link đăng ký", "direct")):
             ttk.Button(steps, text=text, command=lambda st=step: self.on_step(st)).pack(side=tk.LEFT, padx=(0, 4))
-        ttk.Label(fg, text="Các bước áp dụng cho profile đang chọn (không chọn = tất cả). "
-                           "Gặp captcha Google/Shopee app sẽ chờ bạn tự giải rồi chạy tiếp.",
-                  foreground="#555").pack(anchor="w", padx=8)
+        self._hint(ttk.Label(fg, text="Các bước áp dụng cho profile đang chọn (không chọn = tất cả). "
+                                      "Gặp captcha Google/Shopee app sẽ chờ bạn tự giải rồi chạy tiếp.",
+                             foreground="#555"), steps).pack(anchor="w", padx=8)
+
+        self.flow_rows = [flow_row, link_row, steps]
+        self.flow_toggle = ttk.Label(fg, foreground="#06c", cursor="hand2")
+        self.flow_toggle.bind("<Button-1>", lambda e: self._set_flow_rows(not self.flow_rows_hidden))
 
         mid = ttk.Frame(fg)
         mid.pack(fill=tk.X, padx=6, pady=2)
-        pcols = ("name", "port", "state", "phone", "code")
-        pheads = ("Profile", "CDP", "Trạng thái", "Số đã điền", "Mã OTP")
-        pwidths = (160, 60, 220, 120, 90)
+        pcols = ("name", "port", "state", "phone", "code", "ostatus", "remain", "cost")
+        pheads = ("Profile", "CDP", "Trạng thái", "Số đã điền", "Mã OTP", "Đơn", "Còn lại", "Giá")
+        pwidths = (160, 60, 220, 120, 90, 100, 60, 60)
         self.ptree = ttk.Treeview(mid, columns=pcols, show="headings", height=5, selectmode="extended")
         self._enable_drag_select(self.ptree)
         self.ptree.bind("<Control-c>", self.on_copy_profile_names)
@@ -364,6 +589,9 @@ class OtpWindow(tk.Toplevel):
         for col, head, width in zip(pcols, pheads, pwidths):
             self.ptree.heading(col, text=head)
             self.ptree.column(col, width=width, anchor="w" if col in {"name", "state"} else "center")
+        self.ptree.configure(displaycolumns=pcols[:5])
+        self.ptree.bind("<<TreeviewSelect>>", lambda e: self._on_profile_select(), add="+")
+        self.ptree.bind("<ButtonRelease-1>", self._on_profile_cell_click, add="+")
         psb = ttk.Scrollbar(mid, orient=tk.VERTICAL, command=self.ptree.yview)
         self.ptree.configure(yscrollcommand=psb.set)
         self.ptree.pack(side=tk.LEFT, fill=tk.X, expand=True)
@@ -397,13 +625,17 @@ class OtpWindow(tk.Toplevel):
             row = ttk.Frame(bot)
             row.grid(row=r, column=1, sticky="w", pady=2)
             for text, cmd in buttons:
-                ttk.Button(row, text=text, command=cmd).pack(side=tk.LEFT, padx=(0, 4))
+                button = ttk.Button(row, text=text, command=cmd)
+                if text.startswith("📱 Điền số cho"):
+                    self._accent(button)
+                button.pack(side=tk.LEFT, padx=(0, 4))
             if extra:
                 extra(row).pack(side=tk.LEFT, padx=(8, 0))
         self.profiles = {}          # profile_id -> {"id","name","port","state","order_id","slot"}
         self.groups = {}
 
-        fsel = ttk.LabelFrame(body, text="Đơn đang chọn")
+        fsel = self._section(body, "Đơn đang chọn", "🎯", "selected",
+                             lambda: f"{self.sel_phone_var.get()} · OTP {self.sel_code_var.get()}")
         fsel.pack(fill=tk.X, **pad)
         big = ("Consolas", 18, "bold")
         self.sel_phone_var = tk.StringVar(value="—")
@@ -430,7 +662,7 @@ class OtpWindow(tk.Toplevel):
         ttk.Label(fsel, textvariable=self.sel_info_var, foreground="#555").grid(
             row=1, column=0, columnspan=9, sticky="w", padx=8, pady=(0, 6))
 
-        f3 = ttk.LabelFrame(body, text="Đơn thuê số  (bấm vào ô Số hoặc Mã OTP để copy nhanh)")
+        f3 = self._section(body, "Đơn thuê số  (bấm vào ô Số hoặc Mã OTP để copy nhanh)", "📋")
         f3.pack(fill=tk.BOTH, expand=True, **pad)
         cols = ("phone_local", "phone", "code", "status", "remain", "cost", "profile", "id")
         heads = ("Số (điền Shopee)", "Số quốc tế", "Mã OTP", "Trạng thái", "Còn lại", "Giá", "Profile", "Mã đơn")
@@ -473,14 +705,20 @@ class OtpWindow(tk.Toplevel):
                           ("Ẩn đơn đã đóng", self.on_clear_closed)):
             ttk.Button(brow, text=text, command=cmd).pack(side=tk.LEFT, padx=(0, 4), pady=2)
 
-        flog = ttk.LabelFrame(body, text="Nhật ký")
+        flog = self._section(body, "Nhật ký", "📝", "log", lambda: self._last_log)
         flog.pack(fill=tk.X, **pad)
-        self.log_box = ScrolledText(flog, height=7, wrap="word", font=("Consolas", 9), state="disabled")
-        self.log_box.pack(fill=tk.X, padx=6, pady=6)
+        log_wrap = ttk.Frame(flog)
+        log_wrap.pack(fill=tk.X, padx=6, pady=6)
+        self.log_box = tk.Text(log_wrap, height=7, wrap="word", font=("Consolas", 9), state="disabled")
+        log_sb = ttk.Scrollbar(log_wrap, orient=tk.VERTICAL, command=self.log_box.yview)
+        self.log_box.configure(yscrollcommand=log_sb.set)
+        self.log_box.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        log_sb.pack(side=tk.LEFT, fill=tk.Y)
         self.log_box.tag_configure("error", foreground="#c00")
 
     # ------------------------------------------------------------ helpers
     def log(self, text, tag=None):
+        self._last_log = text if len(text) <= 90 else text[:87] + "…"
         self.log_box.configure(state="normal")
         self.log_box.insert(tk.END, f"{datetime.now():%H:%M:%S}  {text}\n", tag)
         self.log_box.see(tk.END)
@@ -533,19 +771,28 @@ class OtpWindow(tk.Toplevel):
 
     def _render(self, oid):
         o = self.orders[oid]
-        remain = ""
-        if o["status"] not in CLOSED and o.get("end"):
-            secs = int((o["end"] - datetime.now(timezone.utc)).total_seconds())
-            remain = f"{secs // 60}:{secs % 60:02d}" if secs > 0 else "0:00"
-        values = (o["phone_local"], o["phone"], o.get("code") or "", STATUS_TEXT.get(o["status"], o["status"]),
+        remain = self._remain_text(o)
+        values = (o["phone_local"], o["phone"], o.get("code") or "", self._status(STATUS_TEXT.get(o["status"], o["status"])),
                   remain, self._cost_text(o), o.get("profile") or "", oid)
         tags = ("ok",) if o["status"] == "ok" else ("closed",) if o["status"] in CLOSED else ()
         if self.tree.exists(oid):
-            self.tree.item(oid, values=values, tags=tags)
+            odd = ("odd",) if "odd" in self.tree.item(oid, "tags") else ()
+            self.tree.item(oid, values=values, tags=tags + odd)
         else:
             self.tree.insert("", 0, iid=oid, values=values, tags=tags)
+            self._restripe(self.tree)
         if oid in self.tree.selection()[:1]:
             self._update_selected()
+        pid = o.get("profile_id")
+        if pid in self.profiles and self.profiles[pid].get("order_id") == oid:
+            self._render_profile(pid)
+
+    @staticmethod
+    def _remain_text(o):
+        if o.get("status") in CLOSED or not o.get("end"):
+            return ""
+        secs = int((o["end"] - datetime.now(timezone.utc)).total_seconds())
+        return f"{secs // 60}:{secs % 60:02d}" if secs > 0 else "0:00"
 
     def _update_selected(self):
         ids = self.selected_ids(silent=True)
@@ -560,12 +807,14 @@ class OtpWindow(tk.Toplevel):
         self.sel_code_var.set(o.get("code") or "—")
         self._show_sel_profile(o.get("profile"))
         extra = f" · đang chọn {len(ids)} đơn" if len(ids) > 1 else ""
-        self.sel_info_var.set(f"+{o['phone']} · {STATUS_TEXT.get(o['status'], o['status'])} · "
+        self.sel_info_var.set(f"+{o['phone']} · {self._status(STATUS_TEXT.get(o['status'], o['status']))} · "
                               f"{o.get('cost') or '?'} USD · đơn {ids[0]}{extra}")
 
     def _show_sel_profile(self, name):
         """Hiện tên profile + nút copy khi đơn đang chọn có profile, ẩn khi không có."""
         self.sel_profile_var.set(name or "")
+        if self._is_collapsed("selected"):
+            return
         for widget, opts in self.sel_profile_widgets:
             if name:
                 widget.grid(**opts)
@@ -745,7 +994,10 @@ class OtpWindow(tk.Toplevel):
     # ------------------------------------------------- kết nối mạng IPv4 / IPv6
     def _set_net_status(self, text, color):
         self.net_status_var.set(text)
-        self.net_status.configure(fg=color)
+        self._net_color = color
+        self._update_net_chip()
+        self.theme.remember(self.net_status, "fg", color)
+        self.net_status.configure(fg=self.theme.color(color))
 
     def _net_report_ok(self, provider):
         info = netmode.last_connection(PROVIDERS[provider]["host"]) or {}
@@ -1083,18 +1335,20 @@ class OtpWindow(tk.Toplevel):
             self.ptree.selection_set(row)
         count = len(self.ptree.selection())
         menu = tk.Menu(self, tearoff=0)
-        menu.add_command(label=f"📱 Điền số ({count} profile)", command=self.on_fill_selected)
-        menu.add_command(label="🔢 Điền mã OTP", command=self.on_fill_otp)
+        menu.add_command(label=self._status(f"📱 Điền số ({count} profile)"), command=self.on_fill_selected)
+        menu.add_command(label=self._status("🔢 Điền mã OTP"), command=self.on_fill_otp)
         menu.add_separator()
         groups = tk.Menu(menu, tearoff=0)
         for name in self.groups:
             groups.add_command(label=name, command=lambda n=name: self.on_move_group(n))
-        menu.add_cascade(label="📂 Chuyển sang nhóm", menu=groups,
+        self.theme.style_menu(menu)
+        self.theme.style_menu(groups)
+        menu.add_cascade(label=self._status("📂 Chuyển sang nhóm"), menu=groups,
                          state="normal" if self.groups else "disabled")
-        menu.add_command(label="📋 Copy tên profile", command=self.on_copy_profile_names)
+        menu.add_command(label=self._status("📋 Copy tên profile"), command=self.on_copy_profile_names)
         menu.add_separator()
-        menu.add_command(label="🧹 Bỏ khỏi bảng (giữ profile)", command=self.on_clear_profiles)
-        menu.add_command(label=f"🗑 Xoá {count} profile khỏi GPM…", command=self.on_delete_selected)
+        menu.add_command(label=self._status("🧹 Bỏ khỏi bảng (giữ profile)"), command=self.on_clear_profiles)
+        menu.add_command(label=self._status(f"🗑 Xoá {count} profile khỏi GPM…"), command=self.on_delete_selected)
         try:
             menu.tk_popup(event.x_root, event.y_root)
         finally:
@@ -1206,12 +1460,45 @@ class OtpWindow(tk.Toplevel):
     def _render_profile(self, pid):
         pr = self.profiles[pid]
         order = self.orders.get(pr.get("order_id") or "", {})
-        values = (pr["name"], pr.get("port") or "", pr.get("state", ""),
-                  order.get("phone_local", ""), order.get("code") or "")
+        status = order.get("status")
+        values = (pr["name"], pr.get("port") or "", self._status(pr.get("state", "")),
+                  order.get("phone_local", ""), order.get("code") or "",
+                  self._status(STATUS_TEXT.get(status, status or "")), self._remain_text(order) if order else "",
+                  self._cost_text(order) if order else "")
+        tags = ("ok",) if status == "ok" else ("closed",) if status in CLOSED else ()
         if self.ptree.exists(pid):
-            self.ptree.item(pid, values=values)
+            odd = ("odd",) if "odd" in self.ptree.item(pid, "tags") else ()
+            self.ptree.item(pid, values=values, tags=tags + odd)
         else:
-            self.ptree.insert("", tk.END, iid=pid, values=values)
+            self.ptree.insert("", tk.END, iid=pid, values=values, tags=tags)
+            self._restripe(self.ptree)
+
+    def _on_profile_select(self):
+        """Giao diện tối: chọn một profile thì chọn luôn đơn của nó (hiện ở 'Đơn đang chọn')."""
+        sel = self.ptree.selection()
+        if self.theme.mode != "dark" or len(sel) != 1 or sel[0] not in self.profiles:
+            return
+        oid = self.profiles[sel[0]].get("order_id")
+        if oid and self.tree.exists(oid):
+            self.tree.selection_set(oid)
+            self.tree.see(oid)
+
+    def _on_profile_cell_click(self, event):
+        """Giao diện tối: bấm ô Số / Mã OTP trong bảng gộp để copy nhanh."""
+        if self.theme.mode != "dark" or getattr(self.ptree, "_drag_state", {}).get("dragged") or event.state & 0x0005:
+            return
+        if self.ptree.identify_region(event.x, event.y) != "cell":
+            return
+        index = int(self.ptree.identify_column(event.x)[1:]) - 1
+        shown = self.ptree["displaycolumns"]
+        column = shown[index] if index < len(shown) else None
+        field = {"phone": "phone_local", "code": "code"}.get(column)
+        row = self.ptree.identify_row(event.y)
+        order = self.orders.get(self.profiles.get(row, {}).get("order_id") or "")
+        if field and order and order.get(field):
+            self.clipboard_clear()
+            self.clipboard_append(order[field])
+            self.log(f"Đã copy: {order[field]}")
 
     def _set_profile(self, pid, **changes):
         if pid in self.profiles:
@@ -1672,6 +1959,12 @@ class OtpWindow(tk.Toplevel):
         for oid, o in self.orders.items():
             if o["status"] not in CLOSED:
                 self._render(oid)
+        if self.theme.mode == "dark":   # giữ sọc đúng sau khi thêm / xoá dòng
+            self._restripe(self.tree)
+            self._restripe(self.ptree)
+        for sec in self.sections:       # tóm tắt trên tiêu đề nhóm đang thu gọn
+            if sec["head"] is not None and sec["stash"] is not None:
+                sec["head"].configure(text=self._section_text(sec))
         if not self.closed:
             self.after(1000, self._tick)
 
