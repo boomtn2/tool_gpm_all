@@ -33,6 +33,7 @@ PROVIDERS = {
 import netmode
 from gpm.client import GPMClient, GPMError
 from gpm.gpm_profile import place_window, running_profile_ports
+import outlook_login
 import shopee_signup
 import ui_theme
 
@@ -380,6 +381,8 @@ class OtpWindow(tk.Toplevel):
             self._render(oid)
         for pid in self.profiles:
             self._render_profile(pid)
+        for email, acc in self.outlook_accounts.items():
+            self._outlook_set(email, acc["state"])
         self._restripe(self.ptree)
         self._restripe(self.tree)
         self.tree.tag_configure("closed", foreground=c("#888"))
@@ -426,7 +429,7 @@ class OtpWindow(tk.Toplevel):
         self.profile_table.pack_configure(fill=tk.BOTH if dark else tk.X, expand=dark)
         self.ptree.pack_configure(fill=tk.BOTH if dark else tk.X)
         # Dành đủ chỗ cho thanh thao tác theo tỉ lệ hiển thị của Windows.
-        base = {"profiles": 940, "orders": 1010, "settings": 1050, "log": 480}
+        base = {"profiles": 940, "orders": 1010, "settings": 1050, "outlook": 860, "log": 480}
         self._min_content_width = round((base[page] if dark else 1080) * self.winfo_fpixels("1i") / 96)
         self._scroll_canvas.xview_moveto(0)
         self._scroll_canvas.yview_moveto(0)
@@ -455,7 +458,7 @@ class OtpWindow(tk.Toplevel):
         self.current_page = "profiles"
         self.nav_buttons = {}
         for key, title in (("profiles", "Profile GPM"), ("orders", "Thuê số & đơn hàng"),
-                           ("settings", "Nguồn SIM & kết nối"), ("log", "Nhật ký")):
+                           ("settings", "Nguồn SIM & kết nối"), ("outlook", "Outlook"), ("log", "Nhật ký")):
             button = ttk.Button(self.nav, text=title, command=lambda k=key: self._show_page(k))
             button.pack(side=tk.LEFT, padx=(0, 6))
             self.nav_buttons[key] = button
@@ -794,6 +797,8 @@ class OtpWindow(tk.Toplevel):
                           ("Ẩn đơn đã đóng", self.on_clear_closed)):
             ttk.Button(brow, text=text, command=cmd).pack(side=tk.LEFT, padx=(0, 4), pady=2)
 
+        fout = self._build_outlook(body, pad)
+
         flog = self._section(body, "Nhật ký", "📝", "log", lambda: self._last_log)
         flog.pack(fill=tk.X, **pad)
         log_wrap = ttk.Frame(flog)
@@ -807,8 +812,182 @@ class OtpWindow(tk.Toplevel):
 
         self.profile_table = mid
         self.pages = {"profiles": (fg,), "orders": (f2, fsel, f3, brow),
-                      "settings": (f1, fnet_box), "log": (flog,)}
+                      "settings": (f1, fnet_box), "outlook": (fout,), "log": (flog,)}
         self.content_layout = [(w, self._pack_opts(w)) for w in body.pack_slaves()]
+
+    # ------------------------------------------------------------ Outlook
+    def _build_outlook(self, body, pad):
+        """Tự thêm tài khoản Hotmail/Outlook vào ứng dụng Outlook mới (olk.exe), từng tài khoản một."""
+        fout = self._section(body, "Đăng nhập Outlook  (thêm tài khoản vào ứng dụng Outlook mới trên Windows)",
+                             "✉", "outlook", lambda: self.outlook_summary)
+        fout.pack(fill=tk.X, **pad)
+        self.outlook_summary = ""
+        self.outlook_accounts = {}      # email -> {"password", "state"}
+        self.outlook_running = False
+        self.outlook_stop = threading.Event()
+
+        top = ttk.Frame(fout)
+        top.pack(fill=tk.X, padx=6, pady=(6, 2))
+        ttk.Label(top, text="Dán tài khoản, mỗi dòng: email|mật khẩu  hoặc  email<Tab>mật khẩu "
+                            "(copy thẳng 2 cột từ Google Sheets được)").pack(side=tk.LEFT)
+        box = ttk.Frame(fout)
+        box.pack(fill=tk.X, padx=6)
+        self.outlook_text = tk.Text(box, height=5, width=60, font=("Consolas", 9), wrap="none")
+        osb = ttk.Scrollbar(box, orient=tk.VERTICAL, command=self.outlook_text.yview)
+        self.outlook_text.configure(yscrollcommand=osb.set)
+        self.outlook_text.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        osb.pack(side=tk.LEFT, fill=tk.Y)
+
+        row = ttk.Frame(fout)
+        row.pack(fill=tk.X, padx=6, pady=4)
+        self.outlook_add_btn = ttk.Button(row, text="➕ Thêm vào bảng", command=self.on_outlook_add)
+        self.outlook_add_btn.pack(side=tk.LEFT, padx=(0, 4))
+        self.outlook_run_btn = self._accent(ttk.Button(row, text="▶ Đăng nhập các tài khoản chưa xong",
+                                                       command=self.on_outlook_run))
+        self.outlook_run_btn.pack(side=tk.LEFT, padx=(0, 4))
+        self.outlook_stop_btn = ttk.Button(row, text="⏹ Dừng sau tài khoản này", command=self.on_outlook_stop,
+                                           state="disabled")
+        self.outlook_stop_btn.pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Button(row, text="🗑 Xoá dòng đã chọn", command=self.on_outlook_remove).pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Button(row, text="📋 Copy email", command=self.on_outlook_copy).pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Label(row, text="Chờ tối đa (giây):").pack(side=tk.LEFT, padx=(10, 4))
+        self.outlook_timeout_var = tk.IntVar(value=int(self.settings.get("outlook_timeout", 180)))
+        ttk.Spinbox(row, from_=60, to=900, increment=30, width=5, textvariable=self.outlook_timeout_var).pack(side=tk.LEFT)
+
+        self._hint(ttk.Label(fout, foreground="#555", wraplength=1000, justify="left",
+                             text="Đang chạy thì đừng dùng chuột / bàn phím: cửa sổ đăng nhập Microsoft phải được bấm "
+                                  "và gõ trực tiếp. Microsoft đòi mã / captcha thì bạn tự làm trong cửa sổ đó, "
+                                  "tool chờ rồi chạy tiếp. Mật khẩu chỉ giữ trong bộ nhớ, không lưu ra file."),
+                   row).pack(anchor="w", padx=8)
+
+        mid = ttk.Frame(fout)
+        mid.pack(fill=tk.X, padx=6, pady=(2, 6))
+        self.otree = ttk.Treeview(mid, columns=("email", "state"), show="headings", height=6, selectmode="extended")
+        self.otree.heading("email", text="Email")
+        self.otree.heading("state", text="Trạng thái")
+        self.otree.column("email", width=280, anchor="w")
+        self.otree.column("state", width=520, anchor="w")
+        self.otree.bind("<Delete>", lambda e: self.on_outlook_remove())
+        self.otree.bind("<Control-c>", lambda e: self.on_outlook_copy())
+        otsb = ttk.Scrollbar(mid, orient=tk.VERTICAL, command=self.otree.yview)
+        self.otree.configure(yscrollcommand=otsb.set)
+        self.otree.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        otsb.pack(side=tk.LEFT, fill=tk.Y)
+        return fout
+
+    def _outlook_set(self, email, state):
+        acc = self.outlook_accounts.get(email)
+        if acc is None:
+            return
+        acc["state"] = state
+        values = (email, self._status(state))
+        if self.otree.exists(email):
+            self.otree.item(email, values=values)
+        else:
+            self.otree.insert("", tk.END, iid=email, values=values)
+        done = sum(1 for a in self.outlook_accounts.values() if a.get("ok"))
+        self.outlook_summary = f"{done}/{len(self.outlook_accounts)} tài khoản đã đăng nhập"
+
+    def on_outlook_add(self):
+        try:
+            accounts = outlook_login.parse_accounts(self.outlook_text.get("1.0", "end"))
+        except ValueError as error:
+            messagebox.showwarning("Sai định dạng", str(error), parent=self)
+            return
+        if not accounts:
+            messagebox.showinfo("Trống", "Dán danh sách tài khoản vào ô trước.", parent=self)
+            return
+        added = 0
+        for email, password in accounts:
+            old = self.outlook_accounts.get(email)
+            if old and old.get("ok"):
+                continue
+            self.outlook_accounts[email] = {"password": password, "state": "Chờ đăng nhập", "ok": False}
+            self._outlook_set(email, "Chờ đăng nhập")
+            added += 1
+        self.outlook_text.delete("1.0", "end")      # không để mật khẩu nằm lại trên màn hình
+        self.log(f"Outlook: thêm {added} tài khoản vào bảng.")
+
+    def on_outlook_remove(self):
+        if self.outlook_running:
+            messagebox.showinfo("Đang chạy", "Dừng đăng nhập trước khi xoá dòng.", parent=self)
+            return
+        for email in self.otree.selection():
+            self.outlook_accounts.pop(email, None)
+            self.otree.delete(email)
+
+    def on_outlook_copy(self):
+        emails = list(self.otree.selection()) or list(self.outlook_accounts)
+        if emails:
+            self.clipboard_clear()
+            self.clipboard_append("\n".join(emails))
+            self.log(f"Đã copy {len(emails)} email.")
+
+    def on_outlook_stop(self):
+        self.outlook_stop.set()
+        self.outlook_stop_btn.configure(state="disabled")
+        self.log("Outlook: sẽ dừng sau tài khoản đang chạy.")
+
+    def on_outlook_run(self):
+        if self.outlook_running:
+            return
+        if self.otree.get_children() == () and self.outlook_text.get("1.0", "end").strip():
+            self.on_outlook_add()
+        selected = [e for e in self.otree.selection() if e in self.outlook_accounts]
+        queue_ = [e for e in (selected or self.otree.get_children()) if not self.outlook_accounts[e].get("ok")]
+        if not queue_:
+            self.log("Outlook: không có tài khoản nào cần đăng nhập.")
+            return
+        try:
+            timeout = max(60, int(self.outlook_timeout_var.get()))
+        except (tk.TclError, ValueError):
+            timeout = 180
+        self.settings["outlook_timeout"] = timeout
+        save_settings(self.settings)
+        self.outlook_running = True
+        self.outlook_stop.clear()
+        self.outlook_run_btn.configure(state="disabled")
+        self.outlook_add_btn.configure(state="disabled")
+        self.outlook_stop_btn.configure(state="normal")
+        for email in queue_:
+            self._outlook_set(email, "Trong hàng chờ…")
+        self.log(f"Outlook: bắt đầu đăng nhập {len(queue_)} tài khoản (đừng dùng chuột/bàn phím).")
+
+        def ui(fn):
+            self.events.put(("call", lambda _r: fn(), None))
+
+        def work():
+            ok_count = 0
+            for i, email in enumerate(queue_, 1):
+                if self.outlook_stop.is_set():
+                    break
+                acc = self.outlook_accounts.get(email)
+                if not acc:
+                    continue
+                ui(lambda e=email, n=i: self._outlook_set(e, f"Đang chạy ({n}/{len(queue_)})…"))
+                try:
+                    ok, msg = outlook_login.login(email, acc["password"], timeout=timeout,
+                                                  notify=lambda t, e=email: ui(lambda: self._outlook_set(e, f"… {t}")))
+                except Exception as error:
+                    ok, msg = False, str(error)
+                acc["ok"] = ok
+                ok_count += ok
+
+                def finish(e=email, ok=ok, msg=msg):
+                    self._outlook_set(e, ("✅ " if ok else "❌ ") + msg)
+                    self.log(f"Outlook {e}: {'OK' if ok else 'LỖI'} – {msg}", None if ok else "error")
+                ui(finish)
+            return ok_count, len(queue_)
+
+        def done(result):
+            ok_count, total = result
+            self.outlook_running = False
+            self.outlook_run_btn.configure(state="normal")
+            self.outlook_add_btn.configure(state="normal")
+            self.outlook_stop_btn.configure(state="disabled")
+            self.log(f"Outlook: xong, {ok_count}/{total} tài khoản đăng nhập được.")
+            self.bell()
+        self.run_bg(work, done, "Đăng nhập Outlook")
 
     # ------------------------------------------------------------ helpers
     def log(self, text, tag=None):

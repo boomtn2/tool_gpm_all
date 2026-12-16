@@ -38,6 +38,41 @@ def parse_accounts(text):
     return accounts
 
 
+# Câu báo của script (tiếng Anh) -> tiếng Việt cho giao diện.
+_STATUS_VI = (
+    ("Opening Outlook", "Đang mở Outlook"),
+    ("Opening Settings > Accounts", "Mở Settings > Accounts > Add account"),
+    ("Continue clicked, adding account", "Đã bấm Continue, Outlook đang thêm tài khoản…"),
+    ("Verify email page", "Microsoft hỏi xác minh email: chọn 'Use your password instead'"),
+    ("Entering password", "Đang nhập mật khẩu"),
+    ("Stay signed in", "Stay signed in: chọn Yes"),
+    ("NEED USER: ", "⚠ Cần bạn xử lý trong cửa sổ Microsoft: "),
+)
+_RESULT_VI = (
+    (r"already been added", "Tài khoản đã có sẵn trong Outlook"),
+    (r"^timed out", "Quá thời gian chờ, kiểm tra cửa sổ Outlook / Microsoft"),
+    (r"^Microsoft: .*incorrect", "Sai mật khẩu"),
+    (r"^Microsoft: .*(doesn't exist|does not exist)", "Tài khoản Microsoft không tồn tại"),
+    (r"^Microsoft: .*(locked|blocked|suspended)", "Tài khoản bị khoá / chặn"),
+    (r"^Outlook says the sign-in did not finish", "Outlook báo chưa đăng nhập xong"),
+    (r"^Outlook did not open", "Không mở được Outlook"),
+)
+
+
+def _vi_status(text):
+    for prefix, vi in _STATUS_VI:
+        if text.startswith(prefix):
+            return vi + text[len(prefix):] if prefix.endswith(": ") else vi
+    return text
+
+
+def _vi_result(text):
+    for pattern, vi in _RESULT_VI:
+        if re.search(pattern, text, re.I):
+            return vi
+    return text
+
+
 def login(email, password, notify=print, timeout=180):
     """Thêm 1 tài khoản vào Outlook. Trả (ok, thông báo). notify(text) nhận các bước đang làm."""
     env = dict(os.environ, OLK_PASSWORD=password)   # mật khẩu qua biến môi trường, không lộ trên dòng lệnh
@@ -50,7 +85,7 @@ def login(email, password, notify=print, timeout=180):
     for line in proc.stdout:
         line = line.strip()
         if line.startswith("STATUS: "):
-            notify(line[8:])
+            notify(_vi_status(line[8:]))
         elif line.startswith("RESULT: "):
             result = line[8:]
         elif line:
@@ -58,7 +93,10 @@ def login(email, password, notify=print, timeout=180):
     proc.wait()
     if result and result.startswith("OK"):
         return True, "Đăng nhập thành công"
-    return False, (result[5:] if result and result.startswith("FAIL ") else result) or f"script exit {proc.returncode}"
+    reason = (result[5:] if result and result.startswith("FAIL ") else result) or f"script exit {proc.returncode}"
+    if re.search(r"already been added", reason, re.I):
+        return True, "Đã có sẵn trong Outlook"
+    return False, _vi_result(reason)
 
 
 def main(argv):
