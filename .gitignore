@@ -14,3 +14,4 @@ build/
 .2ndline-orders.json
 shopee_tool_settings.json
 cache.json
+shopee_email_history.json

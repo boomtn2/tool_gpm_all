@@ -480,6 +480,26 @@ def password_problem(password):
     return None
 
 
+def _type_password(page, box, password, notify, tries=3):
+    """Gõ mật khẩu rồi đợi tới khi ô hiển thị đủ đúng mật khẩu và đứng yên (không còn phím đang xử lý)."""
+    for _ in range(tries):
+        box.click()
+        box.fill("")
+        box.type(password, delay=110)
+        stable_since, last = None, None
+        until = time.monotonic() + 6
+        while time.monotonic() < until:
+            value = box.input_value()
+            if value != last:
+                last, stable_since = value, time.monotonic()
+            elif value == password and time.monotonic() - stable_since >= 0.8:
+                notify("Đã điền đủ mật khẩu")
+                return
+            time.sleep(0.2)
+        notify("Mật khẩu điền chưa đủ, gõ lại…")
+    raise GPMError("Không điền được mật khẩu vào ô Password (ô không nhận đủ ký tự).")
+
+
 def finish_signup(port, password, notify=_noop, timeout=60):
     """Sau khi đã điền OTP: bấm Next, nhập mật khẩu rồi bấm Sign Up (Shopee tự đăng nhập luôn)."""
     problem = password_problem(password)
@@ -502,18 +522,24 @@ def finish_signup(port, password, notify=_noop, timeout=60):
                 time.sleep(0.5)
             # 2. Nhập mật khẩu.
             box = _visible(page.locator(PASSWORD_INPUT))[0]
-            box.click()
-            box.fill("")
-            box.type(password, delay=80)
-            notify("Đã nhập mật khẩu, đang bấm Sign Up…")
-            # 3. Bấm Sign Up khi Shopee mở khoá nút.
+            _type_password(page, box, password, notify)
+            # 3. Bấm Sign Up khi Shopee mở khoá nút VÀ ô mật khẩu vẫn đủ ký tự (không bấm lúc đang gõ dở).
             submit = page.locator("form").filter(has=page.locator(PASSWORD_INPUT)) \
                 .locator("button", has_text=SIGN_UP_TEXT).first
-            until = time.monotonic() + 10
-            while submit.is_disabled() and time.monotonic() < until:
+            until = time.monotonic() + 15
+            while time.monotonic() < until:
+                if box.input_value() != password:
+                    _type_password(page, box, password, notify)       # bị mất / thiếu ký tự: gõ lại
+                    continue
+                if not submit.is_disabled():
+                    break
                 time.sleep(0.3)
             if submit.is_disabled():
                 raise GPMError("Nút Sign Up vẫn bị khoá: Shopee không nhận mật khẩu này.")
+            time.sleep(0.8)                     # cho giao diện cập nhật xong rồi mới bấm
+            if box.input_value() != password:
+                raise GPMError("Ô mật khẩu bị thay đổi trước khi bấm Sign Up, thử lại.")
+            notify("Mật khẩu đã điền xong, đang bấm Sign Up…")
             submit.click()
             # 4. Chờ rời bước mật khẩu = đăng ký + đăng nhập xong.
             while time.monotonic() < deadline + 30:
@@ -523,6 +549,154 @@ def finish_signup(port, password, notify=_noop, timeout=60):
             raise GPMError("Đã bấm Sign Up nhưng trang chưa chuyển, kiểm tra trong trình duyệt.")
     except api.Error as error:
         raise GPMError(f"Lỗi khi hoàn tất đăng ký: {error}") from error
+
+
+EMAIL_PATH = "/user/account/email"
+EMAIL_INPUT = "input[name='email']"
+EMAIL_ERROR = "[id^='authentication-input-error']"
+# Username nằm cạnh link "Edit Profile" ở cột trái trang tài khoản (class bị mã hoá nên tìm theo cấu trúc).
+_USERNAME_JS = """() => {
+  const link = [...document.querySelectorAll("a[href='/user/account/profile']")]
+      .find(a => /edit profile/i.test(a.textContent));
+  if (!link) return "";
+  let box = link.parentElement;
+  while (box && box.children.length < 2) box = box.parentElement;
+  const first = box && box.children[0];
+  return first && first !== link ? first.textContent.trim() : "";
+}"""
+
+
+def email_url(site=DEFAULT_SITE):
+    return f"https://{site}{EMAIL_PATH}"
+
+
+def read_username(page):
+    try:
+        return page.evaluate(_USERNAME_JS) or ""
+    except Exception:
+        return ""
+
+
+def add_email(port, email, notify=_noop, site=DEFAULT_SITE, timeout=120):
+    """Trên trang Add Email ĐANG MỞ của tài khoản Shopee (không tự mở link), lấy username, điền email rồi bấm Next
+    để Shopee gửi mã OTP về email. Trả dict {"username", "submitted", "message"}.
+    submitted=False nghĩa là email CHƯA được gửi đi (có thể dùng cho tài khoản khác)."""
+    api = _playwright_api()
+    result = {"username": "", "submitted": False, "message": ""}
+    try:
+        with _session(port) as page:
+            # Không tự mở link: làm trên trang đang mở, chờ tới khi trang "Add Email Address" hiện đủ
+            # (username ở cột trái + ô nhập email).
+            notify("Chờ trang Add Email Address (ô New Email Address)…")
+            deadline = time.monotonic() + timeout
+            box = page.locator(EMAIL_INPUT).first
+            input_since = None
+            while time.monotonic() < deadline:
+                result["username"] = result["username"] or read_username(page)
+                if _visible(page.locator(EMAIL_INPUT)):
+                    input_since = input_since or time.monotonic()
+                    # Có username thì làm ngay; trang không có cột username thì đợi thêm 3 giây rồi vẫn làm.
+                    if result["username"] or time.monotonic() - input_since > 3:
+                        break
+                else:
+                    input_since = None
+                time.sleep(0.5)
+            if not _visible(page.locator(EMAIL_INPUT)):
+                raise GPMError("Không thấy ô 'New Email Address' trên trang đang mở "
+                               "(mở trang Add Email trong profile trước, hoặc tài khoản đã có email).")
+            notify(f"Username: {result['username'] or '?'}; đang điền email…")
+            box.click()
+            box.fill("")
+            box.type(email, delay=60)
+            form = page.locator("form").filter(has=page.locator(EMAIL_INPUT))
+            button = form.locator("button", has_text=re.compile(r"^\s*Next\s*$", re.I)).first
+            until = time.monotonic() + 10
+            while time.monotonic() < until:
+                errors = [e.inner_text().strip() for e in _visible(page.locator(EMAIL_ERROR))]
+                errors = [e for e in errors if e]
+                if errors:
+                    raise GPMError(f"Shopee không nhận email: {errors[0]}")
+                if button.get_attribute("aria-disabled") != "true" and button.is_enabled():
+                    break
+                time.sleep(0.3)
+            else:
+                raise GPMError("Nút Next vẫn bị khoá sau khi điền email.")
+            button.click()
+            result["submitted"] = True
+            notify("Đã bấm Next, chờ Shopee gửi OTP…")
+            # Chờ rời bước nhập email (sang bước nhập OTP / xác minh) hoặc Shopee báo lỗi.
+            until = time.monotonic() + 20
+            while time.monotonic() < until:
+                errors = [e.inner_text().strip() for e in _visible(page.locator(EMAIL_ERROR))]
+                errors = [e for e in errors if e]
+                if errors:
+                    result["message"] = f"Shopee báo: {errors[0]}"
+                    return result
+                if not _visible(page.locator(EMAIL_INPUT)):
+                    result["message"] = "Đã gửi, chờ nhập OTP email"
+                    return result
+                time.sleep(0.5)
+            result["message"] = "Đã bấm Next (chưa thấy chuyển bước, kiểm tra trong trình duyệt)"
+            return result
+    except api.TimeoutError as error:
+        raise GPMError("Trang email Shopee tải quá lâu.") from error
+    except api.Error as error:
+        raise GPMError(f"Lỗi khi điền email: {error}") from error
+
+
+EMAIL_OTP_INPUT = "input[aria-label='Email Verification Code'], input[autocomplete='one-time-code']"
+
+
+def fill_email_otp(port, code, notify=_noop, timeout=30):
+    """Bước "Your verification code is sent via Email": điền mã OTP email rồi bấm Next.
+    Trả câu báo kết quả; lỗi thì ném GPMError."""
+    api = _playwright_api()
+    try:
+        with _session(port) as page:
+            deadline = time.monotonic() + timeout
+            boxes = []
+            while time.monotonic() < deadline:
+                boxes = [b for b in _visible(page.locator(EMAIL_OTP_INPUT)) if b.is_enabled()]
+                if boxes:
+                    break
+                time.sleep(0.5)
+            if not boxes:
+                raise GPMError("Không thấy ô nhập mã OTP email trên trang Shopee (đã sang bước khác?).")
+            box = boxes[0]
+            for _ in range(3):
+                box.click()
+                box.fill("")
+                box.type(code, delay=120)
+                until = time.monotonic() + 4
+                while time.monotonic() < until and box.input_value() != code:
+                    time.sleep(0.2)
+                if box.input_value() == code:
+                    break
+            else:
+                raise GPMError("Ô OTP không nhận đủ mã.")
+            notify("Đã điền mã OTP email, đang bấm Next…")
+            button = page.locator("button", has_text=re.compile(r"^\s*Next\s*$", re.I)).first
+            until = time.monotonic() + 10
+            while time.monotonic() < until and (not button.is_visible() or button.is_disabled()):
+                if not _visible(page.locator(EMAIL_OTP_INPUT)):
+                    return "Đã xác nhận email (Shopee tự chuyển bước)"
+                time.sleep(0.3)
+            if button.is_visible() and not button.is_disabled():
+                time.sleep(0.5)
+                button.click()
+            # Chờ rời bước OTP; Shopee báo sai mã thì ô vẫn còn kèm dòng lỗi.
+            until = time.monotonic() + 15
+            while time.monotonic() < until:
+                if not _visible(page.locator(EMAIL_OTP_INPUT)):
+                    return "Đã xác nhận email"
+                errors = [t for t in (e.inner_text().strip() for e in
+                                      _visible(page.locator(".EvuAx5, [role='alert'], [aria-live='polite']"))) if t]
+                if errors and re.search(r"(?i)invalid|incorrect|wrong|expired|sai", errors[0]):
+                    raise GPMError(f"Shopee báo: {errors[0]}")
+                time.sleep(0.5)
+            return "Đã bấm Next (chưa thấy chuyển bước, kiểm tra trong trình duyệt)"
+    except api.Error as error:
+        raise GPMError(f"Lỗi khi điền OTP email: {error}") from error
 
 
 def fill_otp(port, code, timeout=60):

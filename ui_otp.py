@@ -10,6 +10,7 @@ Chạy riêng: python ui_otp.py   (hoặc bấm nút trong ui.py)
 import json
 import os
 import queue
+import re
 import sys
 import threading
 import time
@@ -59,6 +60,26 @@ def load_settings():
 def save_settings(data):
     try:
         SETTINGS_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    except OSError:
+        pass
+
+
+# Lịch sử gắn email cho tài khoản Shopee + kho email (chỉ email, không mật khẩu) lấy từ tab Outlook.
+EMAIL_HISTORY_FILE = KEY_FILE.with_name("shopee_email_history.json")
+
+
+def load_email_history():
+    try:
+        data = json.loads(EMAIL_HISTORY_FILE.read_text(encoding="utf-8"))
+        return {"pool": list(data.get("pool", [])), "history": list(data.get("history", [])),
+                "used": list(data.get("used", []))}      # used: email đã dùng của lịch sử đã xoá
+    except (OSError, ValueError, AttributeError):
+        return {"pool": [], "history": [], "used": []}
+
+
+def save_email_history(data):
+    try:
+        EMAIL_HISTORY_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
     except OSError:
         pass
 
@@ -429,7 +450,7 @@ class OtpWindow(tk.Toplevel):
         self.profile_table.pack_configure(fill=tk.BOTH if dark else tk.X, expand=dark)
         self.ptree.pack_configure(fill=tk.BOTH if dark else tk.X)
         # Dành đủ chỗ cho thanh thao tác theo tỉ lệ hiển thị của Windows.
-        base = {"profiles": 940, "orders": 1010, "settings": 1050, "outlook": 860, "log": 480}
+        base = {"profiles": 940, "orders": 1010, "settings": 1050, "outlook": 860, "email": 1000, "log": 480}
         self._min_content_width = round((base[page] if dark else 1080) * self.winfo_fpixels("1i") / 96)
         self._scroll_canvas.xview_moveto(0)
         self._scroll_canvas.yview_moveto(0)
@@ -458,7 +479,7 @@ class OtpWindow(tk.Toplevel):
         self.current_page = "profiles"
         self.nav_buttons = {}
         for key, title in (("profiles", "Profile GPM"), ("orders", "Thuê số & đơn hàng"),
-                           ("settings", "Nguồn SIM & kết nối"), ("outlook", "Outlook"), ("log", "Nhật ký")):
+                           ("settings", "Nguồn SIM & kết nối"), ("outlook", "Outlook"), ("email", "Gắn email Shopee"), ("log", "Nhật ký")):
             button = ttk.Button(self.nav, text=title, command=lambda k=key: self._show_page(k))
             button.pack(side=tk.LEFT, padx=(0, 6))
             self.nav_buttons[key] = button
@@ -682,6 +703,13 @@ class OtpWindow(tk.Toplevel):
         bot = ttk.Frame(fg)
         bot.pack(fill=tk.X, padx=6, pady=(2, 6))
         self.autofill_var = tk.BooleanVar(value=True)
+        self.email_info_var = tk.StringVar()      # "Kho: N email · còn dùng được: M" (cập nhật ở mục Gắn email)
+        self.autoemail_var = tk.BooleanVar(value=self.settings.get("auto_email", False))
+        self.autoemailotp_var = tk.BooleanVar(value=self.settings.get("auto_email_otp", False))
+        self.outlook_lock = threading.Lock()     # mỗi lúc chỉ 1 tác vụ điều khiển ứng dụng Outlook
+        self.email_otp_pending = {}              # profile_id -> thông tin chờ OTP email
+        self.email_otp_mutex = threading.Lock()
+        self.email_otp_worker = False
         self.topmost_var = tk.BooleanVar(value=False)
         groups = (
             ("Điền:", (("📱 Điền số cho TẤT CẢ", self.on_fill_all),
@@ -690,6 +718,10 @@ class OtpWindow(tk.Toplevel):
              lambda row: ttk.Checkbutton(row, text="Tự điền OTP khi có mã", variable=self.autofill_var)),
             ("Hoàn tất:", (("✅ Next + mật khẩu + Sign Up", self.on_finish_selected),),
              self._make_finish_box),
+            ("Gắn email:", (("📧 Gắn email cho profile đã chọn", self.on_add_email_selected),
+                            ("🔑 Điền OTP email", self.on_email_otp_selected),
+                            ("📜 Xem lịch sử email", lambda: self._show_page("email"))),
+             self._make_auto_email_box),
             ("Copy:", (("📋 Copy SĐT", lambda: self.on_copy_profile_field("phone_local")),
                        ("📋 Copy OTP", lambda: self.on_copy_profile_field("code")),
                        ("📋 Copy profile", self.on_copy_profile_names)),
@@ -719,8 +751,8 @@ class OtpWindow(tk.Toplevel):
                 button.pack(side=tk.LEFT, padx=(0, 4))
             if extra:
                 extra(row).pack(side=tk.LEFT, padx=(8, 0))
-        # Hàng "Điền", "Hoàn tất" và "Copy" luôn hiện; các hàng quản lý còn lại thu gọn được ở giao diện tối.
-        self.management_controls = [w for w in bot.grid_slaves() if int(w.grid_info()["row"]) > 2]
+        # Hàng "Điền", "Hoàn tất", "Gắn email" và "Copy" luôn hiện; các hàng quản lý còn lại thu gọn được ở giao diện tối.
+        self.management_controls = [w for w in bot.grid_slaves() if int(w.grid_info()["row"]) > 3]
         self.management_toggle = ttk.Button(bot.grid_slaves(row=0, column=1)[0],
                                             command=lambda: self._show_management(not self.management_open))
         self.profiles = {}          # profile_id -> {"id","name","port","state","order_id","slot"}
@@ -798,6 +830,7 @@ class OtpWindow(tk.Toplevel):
             ttk.Button(brow, text=text, command=cmd).pack(side=tk.LEFT, padx=(0, 4), pady=2)
 
         fout = self._build_outlook(body, pad)
+        femail = self._build_email_history(body, pad)
 
         flog = self._section(body, "Nhật ký", "📝", "log", lambda: self._last_log)
         flog.pack(fill=tk.X, **pad)
@@ -812,7 +845,7 @@ class OtpWindow(tk.Toplevel):
 
         self.profile_table = mid
         self.pages = {"profiles": (fg,), "orders": (f2, fsel, f3, brow),
-                      "settings": (f1, fnet_box), "outlook": (fout,), "log": (flog,)}
+                      "settings": (f1, fnet_box), "outlook": (fout,), "email": (femail,), "log": (flog,)}
         self.content_layout = [(w, self._pack_opts(w)) for w in body.pack_slaves()]
 
     # ------------------------------------------------------------ Outlook
@@ -898,6 +931,7 @@ class OtpWindow(tk.Toplevel):
             messagebox.showinfo("Trống", "Dán danh sách tài khoản vào ô trước.", parent=self)
             return
         added = 0
+        self._add_to_email_pool([email for email, _ in accounts])
         for email, password in accounts:
             old = self.outlook_accounts.get(email)
             if old and old.get("ok"):
@@ -966,8 +1000,9 @@ class OtpWindow(tk.Toplevel):
                     continue
                 ui(lambda e=email, n=i: self._outlook_set(e, f"Đang chạy ({n}/{len(queue_)})…"))
                 try:
-                    ok, msg = outlook_login.login(email, acc["password"], timeout=timeout,
-                                                  notify=lambda t, e=email: ui(lambda: self._outlook_set(e, f"… {t}")))
+                    with self.outlook_lock:        # không chạy cùng lúc với bước đọc OTP email
+                        ok, msg = outlook_login.login(email, acc["password"], timeout=timeout,
+                                                      notify=lambda t, e=email: ui(lambda: self._outlook_set(e, f"… {t}")))
                 except Exception as error:
                     ok, msg = False, str(error)
                 acc["ok"] = ok
@@ -988,6 +1023,577 @@ class OtpWindow(tk.Toplevel):
             self.log(f"Outlook: xong, {ok_count}/{total} tài khoản đăng nhập được.")
             self.bell()
         self.run_bg(work, done, "Đăng nhập Outlook")
+
+    # ------------------------------------------------------------ gắn email Shopee
+    HISTORY_COLS = ("time", "profile", "username", "phone", "email", "otp", "status")
+
+    def _build_email_history(self, body, pad):
+        """Gắn email (lấy từ kho email tab Outlook) cho tài khoản Shopee trên profile, kèm bảng lịch sử."""
+        self.email_data = load_email_history()
+        self.email_reserved = set()     # email đang được dùng bởi tác vụ đang chạy
+        fe = self._section(body, "Gắn email Shopee  (trên trang Add Email đang mở: lấy username, điền email rồi gửi OTP)",
+                           "📧", "email_history", lambda: self.email_info_var.get())
+        fe.pack(fill=tk.X, **pad)
+        row = ttk.Frame(fe)
+        row.pack(fill=tk.X, padx=6, pady=(6, 2))
+        self._accent(ttk.Button(row, text="📧 Gắn email cho profile đã chọn",
+                                command=self.on_add_email_selected)).pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Button(row, text="🔑 Điền OTP email", command=self.on_email_otp_selected).pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Button(row, text="📋 Copy vùng đã chọn", command=self.on_copy_email_history).pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Button(row, text="🗑 Xoá dòng lịch sử", command=self.on_delete_email_history).pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Button(row, text="🧹 Xoá toàn bộ lịch sử", command=self.on_clear_email_history).pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Label(row, textvariable=self.email_info_var, foreground="#555").pack(side=tk.LEFT, padx=(10, 0))
+        ttk.Checkbutton(row, text="Tự gắn email sau Sign Up", variable=self.autoemail_var,
+                        command=self._save_auto_email).pack(side=tk.LEFT, padx=(10, 0))
+        ttk.Checkbutton(row, text="Tự điền OTP email", variable=self.autoemailotp_var,
+                        command=self._save_auto_email).pack(side=tk.LEFT, padx=(8, 0))
+
+        inp = ttk.Frame(fe)
+        inp.pack(fill=tk.X, padx=6, pady=(4, 2))
+        left = ttk.Frame(inp)
+        left.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        ttk.Label(left, text="Email đầu vào (mỗi dòng 1 email; dán cả cột email|mật khẩu cũng được):").pack(anchor="w")
+        tbox = ttk.Frame(left)
+        tbox.pack(fill=tk.BOTH, expand=True)
+        self.email_input = tk.Text(tbox, height=6, width=40, font=("Consolas", 9), wrap="none")
+        isb = ttk.Scrollbar(tbox, orient=tk.VERTICAL, command=self.email_input.yview)
+        self.email_input.configure(yscrollcommand=isb.set)
+        self.email_input.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        isb.pack(side=tk.LEFT, fill=tk.Y)
+        brow = ttk.Frame(left)
+        brow.pack(fill=tk.X, pady=(4, 0))
+        ttk.Button(brow, text="➕ Thêm vào kho", command=self.on_email_pool_add).pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Button(brow, text="🗑 Xoá email chưa dùng đã chọn", command=self.on_email_pool_remove).pack(
+            side=tk.LEFT, padx=(0, 4))
+        ttk.Button(brow, text="📋 Copy email", command=self.on_email_pool_copy).pack(side=tk.LEFT)
+        right = ttk.Frame(inp)
+        right.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(10, 0))
+        ttk.Label(right, text="Kho email (thứ tự cấp: email đã login Outlook trước, rồi theo thứ tự thêm):").pack(anchor="w")
+        pbox = ttk.Frame(right)
+        pbox.pack(fill=tk.BOTH, expand=True)
+        self.pool_tree = ttk.Treeview(pbox, columns=("email", "state"), show="headings", height=6, selectmode="extended")
+        self.pool_tree.heading("email", text="Email")
+        self.pool_tree.heading("state", text="Trạng thái")
+        self.pool_tree.column("email", width=240, anchor="w")
+        self.pool_tree.column("state", width=200, anchor="w")
+        self.pool_tree.bind("<Delete>", lambda e: self.on_email_pool_remove())
+        self.pool_tree.bind("<Control-c>", lambda e: self.on_email_pool_copy())
+        self._enable_drag_select(self.pool_tree)
+        psb = ttk.Scrollbar(pbox, orient=tk.VERTICAL, command=self.pool_tree.yview)
+        self.pool_tree.configure(yscrollcommand=psb.set)
+        self.pool_tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        psb.pack(side=tk.LEFT, fill=tk.Y)
+        ttk.Label(fe, text="Lịch sử gắn email:").pack(anchor="w", padx=8, pady=(6, 0))
+
+        self._hint(ttk.Label(fe, foreground="#555", wraplength=1000, justify="left",
+                             text="Mở trang Add Email Address trong profile (tool KHÔNG tự mở link), chọn profile ở tab Profile GPM "
+                                  "rồi bấm 'Gắn email': tool chờ tới khi trang hiện ô New Email Address (tối đa 2 phút). Email lấy "
+                                  "theo thứ tự trong kho (ưu tiên email đã đăng nhập Outlook xong); email đã gửi cho "
+                                  "một tài khoản sẽ không dùng lại. Lịch sử lưu ở file shopee_email_history.json.\n"
+                                  "Copy sang Excel: kéo chuột / Ctrl / Shift / Ctrl+A để bôi dòng; bấm tiêu đề cột để "
+                                  "chọn cột (Ctrl + bấm để chọn nhiều cột, Esc bỏ chọn); Ctrl+C hoặc chuột phải để copy."),
+                   row).pack(anchor="w", padx=8)
+        mid = ttk.Frame(fe)
+        mid.pack(fill=tk.X, padx=6, pady=(2, 6))
+        widths = (115, 150, 120, 100, 220, 80, 250)
+        self.etree = ttk.Treeview(mid, columns=self.HISTORY_COLS, show="headings", height=7, selectmode="extended")
+        self.history_cols_sel = []      # cột đang "bôi" để copy (rỗng = copy cả dòng)
+        for col, width in zip(self.HISTORY_COLS, widths):
+            self.etree.column(col, width=width, anchor="w")
+        self._render_history_heads()
+        self._enable_drag_select(self.etree)
+        self.etree.bind("<Control-c>", lambda e: self.on_copy_email_history())
+        self.etree.bind("<Control-C>", lambda e: self.on_copy_email_history())
+        self.etree.bind("<Control-a>", lambda e: (self.etree.selection_set(self.etree.get_children()), "break")[1])
+        self.etree.bind("<Escape>", lambda e: self._select_history_col(None))
+        self.etree.bind("<Button-3>", self._history_popup)
+        esb = ttk.Scrollbar(mid, orient=tk.VERTICAL, command=self.etree.yview)
+        self.etree.configure(yscrollcommand=esb.set)
+        self.etree.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        esb.pack(side=tk.LEFT, fill=tk.Y)
+        seen = set()
+        for i, rec in enumerate(self.email_data["history"]):
+            if not rec.get("id") or rec["id"] in seen:
+                rec["id"] = f"h{i}_{time.time_ns()}"
+            seen.add(rec["id"])
+            self._render_history(rec)
+        self._update_email_info()
+        return fe
+
+    def _render_history(self, rec):
+        values = tuple(rec.get(c, "") for c in self.HISTORY_COLS)
+        if self.etree.exists(rec["id"]):
+            self.etree.item(rec["id"], values=values)
+        else:
+            self.etree.insert("", 0, iid=rec["id"], values=values)
+
+    def _used_emails(self):
+        used = {r["email"].lower() for r in self.email_data["history"] if r.get("used")}
+        used |= {e.lower() for e in self.email_data.get("used", [])}
+        return used | {e.lower() for e in self.email_reserved}
+
+    def _free_emails(self):
+        used = self._used_emails()
+        ready = [e for e, a in self.outlook_accounts.items() if a.get("ok")]
+        ordered = ready + [e for e in self.email_data["pool"] if e not in ready]
+        free, seen = [], set()
+        for e in ordered:
+            if e.lower() not in used and e.lower() not in seen:
+                seen.add(e.lower())
+                free.append(e)
+        return free
+
+    def _update_email_info(self):
+        self.email_info_var.set(f"Kho: {len(self.email_data['pool'])} email · còn dùng được: {len(self._free_emails())}")
+        self._render_pool()
+
+    def _render_pool(self):
+        if not hasattr(self, "pool_tree"):
+            return
+        owner = {}
+        for r in self.email_data["history"]:
+            if r.get("used"):
+                owner[r["email"].lower()] = r.get("profile", "")
+        old_used = {e.lower() for e in self.email_data.get("used", [])}
+        reserved = {e.lower() for e in self.email_reserved}
+        ready = {e.lower() for e, a in self.outlook_accounts.items() if a.get("ok")}
+        selected = set(self.pool_tree.selection())
+        self.pool_tree.delete(*self.pool_tree.get_children())
+        for email in self.email_data["pool"]:
+            key = email.lower()
+            if key in reserved:
+                state = "⏳ Đang gắn"
+            elif key in owner:
+                state = f"Đã dùng · {owner[key]}"
+            elif key in old_used:
+                state = "Đã dùng (lịch sử đã xoá)"
+            else:
+                state = "✅ Chưa dùng" + (" · đã login Outlook" if key in ready else "")
+            self.pool_tree.insert("", tk.END, iid=email, values=(email, self._status(state)))
+        keep = [i for i in selected if self.pool_tree.exists(i)]
+        if keep:
+            self.pool_tree.selection_set(keep)
+
+    @staticmethod
+    def _parse_emails(text):
+        """Mỗi dòng 1 email; dòng có nhiều cột (Tab, |, ;, dấu phẩy, khoảng trắng) thì lấy cột chứa '@' đầu tiên."""
+        emails, bad = [], []
+        for raw in text.splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = [p.strip() for p in re.split(r"[\t|;,\s]+", line) if p.strip()]
+            found = next((p for p in parts if re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", p)), None)
+            (emails if found else bad).append(found or line)
+        return emails, bad
+
+    def on_email_pool_add(self):
+        emails, bad = self._parse_emails(self.email_input.get("1.0", "end"))
+        if not emails:
+            messagebox.showinfo("Trống", "Dán email vào ô (mỗi dòng 1 email; copy cả cột email|mật khẩu cũng được).",
+                                parent=self)
+            return
+        before = len(self.email_data["pool"])
+        self._add_to_email_pool(emails)
+        added = len(self.email_data["pool"]) - before
+        self.email_input.delete("1.0", "end")
+        used = self._used_emails()
+        reused = sum(1 for e in emails if e.lower() in used)
+        msg = f"Kho email: thêm {added} email mới ({len(emails) - added} đã có sẵn)"
+        if reused:
+            msg += f", {reused} email đã dùng trước đó sẽ KHÔNG được cấp lại"
+        self.log(msg + "." + (f" Bỏ qua {len(bad)} dòng không phải email." if bad else ""))
+
+    def on_email_pool_remove(self):
+        ids = list(self.pool_tree.selection())
+        if not ids:
+            self.log("Chọn email trong bảng kho để xoá.")
+            return
+        used = self._used_emails()
+        removable = [e for e in ids if e.lower() not in used]
+        if len(removable) < len(ids):
+            self.log(f"Giữ lại {len(ids) - len(removable)} email đã dùng / đang dùng (không xoá khỏi kho).")
+        if not removable:
+            return
+        drop = {e.lower() for e in removable}
+        self.email_data["pool"] = [e for e in self.email_data["pool"] if e.lower() not in drop]
+        save_email_history(self.email_data)
+        self._update_email_info()
+        self.log(f"Đã xoá {len(removable)} email chưa dùng khỏi kho.")
+
+    def on_email_pool_copy(self):
+        ids = [i for i in self.pool_tree.get_children() if i in set(self.pool_tree.selection())] or \
+            [e for e in self._free_emails()]
+        if ids:
+            self.clipboard_clear()
+            self.clipboard_append("\r\n".join(ids))
+            self.log(f"Đã copy {len(ids)} email.")
+
+    def _make_auto_email_box(self, row):
+        box = ttk.Frame(row)
+        ttk.Checkbutton(box, text="Tự gắn email sau Sign Up", variable=self.autoemail_var,
+                        command=self._save_auto_email).pack(side=tk.LEFT)
+        ttk.Checkbutton(box, text="Tự điền OTP email (đọc từ Outlook)", variable=self.autoemailotp_var,
+                        command=self._save_auto_email).pack(side=tk.LEFT, padx=(8, 0))
+        ttk.Label(box, textvariable=self.email_info_var, foreground="#777").pack(side=tk.LEFT, padx=(10, 0))
+        return box
+
+    def _save_auto_email(self):
+        self.settings["auto_email"] = self.autoemail_var.get()
+        self.settings["auto_email_otp"] = self.autoemailotp_var.get()
+        save_settings(self.settings)
+
+    def _add_to_email_pool(self, emails):
+        known = {e.lower() for e in self.email_data["pool"]}
+        for e in emails:
+            if e.lower() not in known:
+                known.add(e.lower())
+                self.email_data["pool"].append(e)
+        save_email_history(self.email_data)
+        self._update_email_info()
+
+    def on_add_email_selected(self):
+        ids = list(self.ptree.selection())
+        if not ids:
+            messagebox.showinfo("Chưa chọn", "Chọn profile (đã đăng nhập Shopee) trong bảng profile.", parent=self)
+            return
+        targets = [p for p in self._profile_targets(ids) if p.get("port")]
+        if not targets:
+            self.log("Các profile đã chọn chưa mở.")
+            return
+        if not self._free_emails():
+            messagebox.showwarning("Hết email", "Không còn email nào chưa dùng. Dán thêm email vào ô 'Email đầu vào' "
+                                                "ở tab Gắn email Shopee.", parent=self)
+            self._show_page("email")
+            return
+        done_before = self._profiles_with_email()
+        again = [p["name"] for p in targets if p["id"] in done_before]
+        if again and not messagebox.askyesno(
+                "Đã gắn email", f"{len(again)} profile đã được gắn email trước đó ({', '.join(again[:5])}"
+                f"{'…' if len(again) > 5 else ''}).\nVẫn gắn email MỚI cho các profile này?", parent=self):
+            targets = [p for p in targets if p["id"] not in done_before]
+            if not targets:
+                return
+        self._start_email_jobs(targets)
+
+    def _profiles_with_email(self):
+        return {r["profile_id"]: r["email"] for r in self.email_data["history"]
+                if r.get("used") and not str(r.get("status", "")).startswith("Lỗi: Shopee không nhận")}
+
+    def _start_email_jobs(self, targets):
+        """Cấp email còn trống cho từng profile rồi chạy gắn email (mỗi profile một luồng)."""
+        free = self._free_emails()
+        if len(free) < len(targets):
+            self.log(f"⚠ Chỉ còn {len(free)} email cho {len(targets)} profile, các profile sau sẽ bỏ qua.", "error")
+        try:
+            site = shopee_signup.site_of(shopee_signup.normalize_url(self.link_var.get()))
+        except ValueError:
+            site = shopee_signup.DEFAULT_SITE
+        for pr, email in zip(targets, free):
+            order = self.orders.get(pr.get("order_id") or "") or {}
+            rec = {"id": f"h{time.time_ns()}_{len(self.email_data['history'])}", "time": f"{datetime.now():%d/%m %H:%M:%S}", "profile": pr["name"],
+                   "profile_id": pr["id"], "username": "", "phone": order.get("phone_local", ""), "email": email,
+                   "status": "Đang chạy…", "used": False, "otp": "",
+                   "day": f"{datetime.now():%Y-%m-%d}", "since": datetime.now().hour * 60 + datetime.now().minute - 1}
+            self.email_reserved.add(email)
+            self.email_data["history"].append(rec)
+            self._render_history(rec)
+            self._set_profile(pr["id"], state="📧 Đang gắn email…")
+            self._run_add_email(pr, rec, site)
+        self._update_email_info()
+
+    def _run_add_email(self, pr, rec, site):
+        pid, port, email = pr["id"], pr["port"], rec["email"]
+
+        def notify(text):
+            self.events.put(("call", lambda _r: self._set_profile(pid, state=text), None))
+
+        def work():
+            try:
+                return shopee_signup.add_email(port, email, notify, site=site), None
+            except Exception as error:
+                return None, str(error)
+
+        def done(outcome):
+            result, error = outcome
+            self.email_reserved.discard(email)
+            if result:
+                rec.update(username=result["username"], used=result["submitted"], status=result["message"])
+                self._set_profile(pid, state=f"📧 {result['message']}")
+                self.log(f"{pr['name']}: username {result['username'] or '?'} · email {email} · {result['message']}")
+                if result["submitted"] and result["message"].startswith("Đã gửi") and self.autoemailotp_var.get():
+                    self._email_otp_for(pid)
+            else:
+                rejected = error.startswith("Shopee không nhận email")   # email hỏng / đã có người dùng
+                rec.update(status=f"Lỗi: {error}", used=rejected)
+                self._set_profile(pid, state=f"Lỗi email: {error}"[:60])
+                note = "bỏ email này" if rejected else f"email {email} vẫn dùng lại được"
+                self.log(f"{pr['name']}: gắn email lỗi – {error} ({note})", "error")
+            self._render_history(rec)
+            save_email_history(self.email_data)
+            self._update_email_info()
+        save_email_history(self.email_data)
+        self.run_bg(work, done, f"Gắn email {pr['name']}")
+
+    HISTORY_HEADS = ("Thời gian", "Profile GPM", "Username", "SĐT", "Email", "OTP email", "Trạng thái")
+
+    def _render_history_heads(self):
+        for col, head in zip(self.HISTORY_COLS, self.HISTORY_HEADS):
+            mark = "✓ " if col in self.history_cols_sel else ""
+            self.etree.heading(col, text=mark + head,
+                               command=lambda c=col: self._select_history_col(c, add=self._ctrl_down()))
+
+    def _ctrl_down(self):
+        # Tk không truyền event cho lệnh của tiêu đề: đọc trạng thái phím Ctrl hiện tại.
+        try:
+            import ctypes
+            return bool(ctypes.windll.user32.GetKeyState(0x11) & 0x8000)
+        except Exception:
+            return False
+
+    def _select_history_col(self, col, add=False):
+        """Bấm tiêu đề = chọn cột đó để copy; Ctrl + bấm = chọn thêm / bỏ cột; bấm lại cột duy nhất = bỏ chọn."""
+        if col is None:
+            self.history_cols_sel = []
+        elif add:
+            if col in self.history_cols_sel:
+                self.history_cols_sel.remove(col)
+            else:
+                self.history_cols_sel.append(col)
+        else:
+            self.history_cols_sel = [] if self.history_cols_sel == [col] else [col]
+        self._render_history_heads()
+        if self.history_cols_sel:
+            names = ", ".join(self.HISTORY_HEADS[self.HISTORY_COLS.index(c)] for c in self._history_cols())
+            self.log(f"Đã chọn cột: {names}. Ctrl+C để copy (dòng đã bôi, hoặc cả cột nếu chưa bôi dòng nào).")
+
+    def _history_cols(self):
+        """Các cột sẽ copy, theo thứ tự trong bảng."""
+        return [c for c in self.HISTORY_COLS if c in self.history_cols_sel] or list(self.HISTORY_COLS)
+
+    def _copy_history(self, rows, cols, header=False):
+        idx = [self.HISTORY_COLS.index(c) for c in cols]
+        lines = []
+        if header:
+            lines.append("\t".join(self.HISTORY_HEADS[i] for i in idx))
+        for iid in rows:
+            values = self.etree.item(iid, "values")
+            lines.append("\t".join(str(values[i]).replace("\t", " ").replace("\n", " ") if i < len(values) else ""
+                                   for i in idx))
+        self.clipboard_clear()
+        self.clipboard_append("\r\n".join(lines))
+        self.log(f"Đã copy {len(rows)} dòng × {len(cols)} cột (dán thẳng vào Excel / Google Sheets).")
+
+    def _history_rows(self, all_if_empty=False):
+        """Dòng đã bôi, theo thứ tự hiển thị trên bảng (không theo thứ tự bấm)."""
+        selected = set(self.etree.selection())
+        rows = [i for i in self.etree.get_children() if i in selected]
+        return rows or (list(self.etree.get_children()) if all_if_empty else [])
+
+    def _email_record_of(self, pid):
+        """Lần gắn email gần nhất (đã gửi) của profile."""
+        recs = [r for r in self.email_data["history"] if r.get("profile_id") == pid and r.get("used")
+                and not str(r.get("status", "")).startswith("Lỗi: Shopee không nhận")]
+        return recs[-1] if recs else None
+
+    def on_email_otp_selected(self):
+        """Bước riêng: đọc OTP email trong Outlook và điền vào Shopee cho các profile đang chọn.
+        Chọn ở bảng profile; nếu không có thì lấy profile của các dòng đang chọn ở bảng lịch sử."""
+        pids = [i for i in self.ptree.selection() if i in self.profiles]
+        if not pids and hasattr(self, "etree"):
+            by_id = {r["id"]: r for r in self.email_data["history"]}
+            pids = [by_id[i]["profile_id"] for i in self.etree.selection() if i in by_id]
+        pids = list(dict.fromkeys(pids))
+        if not pids:
+            messagebox.showinfo("Chưa chọn", "Chọn profile (bảng profile) hoặc dòng lịch sử email cần điền OTP.",
+                                parent=self)
+            return
+        for pid in pids:
+            self._email_otp_for(pid)
+
+    EMAIL_OTP_WAIT = 180          # giây chờ thư OTP cho mỗi profile
+
+    def _email_otp_for(self, pid):
+        """Đưa profile vào hàng chờ OTP email. Một luồng nền quét hộp thư chung của Outlook cho TẤT CẢ profile
+        đang chờ, mỗi mã được gán theo email người nhận ("Tới:") rồi điền vào đúng profile."""
+        pr = self.profiles.get(pid)
+        rec = self._email_record_of(pid)
+        name = (pr or {}).get("name") or (rec or {}).get("profile") or pid
+        if not rec:
+            self.log(f"{name}: chưa gắn email nào, bấm 'Gắn email' trước.")
+            return
+        if not pr or not pr.get("port") or pr.get("state") == "Đã đóng":
+            self.log(f"{name}: profile chưa mở trong bảng (bấm '↻ Nạp profile đang mở').")
+            return
+        email = rec["email"]
+        used = [c for r in self.email_data["history"] if r.get("email", "").lower() == email.lower()
+                for c in str(r.get("otp_used", "")).split(",") if c]
+        since = rec.get("since", -1) if rec.get("day") == f"{datetime.now():%Y-%m-%d}" else -1
+        with self.email_otp_mutex:
+            self.email_otp_pending[pid] = {"email": email, "exclude": used, "since": since, "rec": rec,
+                                           "port": pr["port"], "name": name,
+                                           "deadline": time.monotonic() + self.EMAIL_OTP_WAIT}
+            start = not self.email_otp_worker
+            self.email_otp_worker = True
+        rec.update(status="Đang chờ OTP email trong Outlook…")
+        self._render_history(rec)
+        self._set_profile(pid, state="🔑 Chờ OTP email (Outlook)…")
+        if start:
+            threading.Thread(target=self._email_otp_worker, daemon=True).start()
+
+    def _email_otp_worker(self):
+        def ui(fn):
+            self.events.put(("call", lambda _r: fn(), None))
+        while True:
+            with self.email_otp_mutex:
+                batch = dict(self.email_otp_pending)
+                if not batch:
+                    self.email_otp_worker = False
+                    return
+            wants = {}
+            for info in batch.values():
+                wants[info["email"].lower()] = {"email": info["email"], "since": info["since"],
+                                                "exclude": info["exclude"]}
+            with self.outlook_lock:
+                codes, error = outlook_login.read_shopee_otps(list(wants.values()), timeout=25)
+            now = time.monotonic()
+            for pid, info in batch.items():
+                code = codes.get(info["email"].lower())
+                if code or error or now > info["deadline"]:
+                    with self.email_otp_mutex:
+                        self.email_otp_pending.pop(pid, None)
+                if code:
+                    ui(lambda p=pid, i=info, c=code: self._fill_email_otp(p, i, c))
+                elif error or now > info["deadline"]:
+                    reason = error or f"Chưa thấy thư OTP Shopee gửi tới {info['email']} sau {self.EMAIL_OTP_WAIT} giây"
+                    ui(lambda p=pid, i=info, r=reason: self._email_otp_failed(p, i, r))
+            if not codes and not error:
+                time.sleep(3)
+
+    def _email_otp_failed(self, pid, info, reason):
+        rec = info["rec"]
+        rec.update(status=f"Lỗi OTP email: {reason}")
+        self._render_history(rec)
+        save_email_history(self.email_data)
+        self._set_profile(pid, state=f"Lỗi OTP email: {reason}"[:60])
+        self.log(f"{info['name']}: điền OTP email lỗi – {reason}", "error")
+
+    def _fill_email_otp(self, pid, info, code):
+        rec, port, name = info["rec"], info["port"], info["name"]
+        rec.update(otp=code, status=f"Đã đọc OTP {code}, đang điền…")
+        self._render_history(rec)
+        save_email_history(self.email_data)
+        self._set_profile(pid, state=f"🔑 OTP {code}, đang điền vào Shopee…")
+
+        def notify(text):
+            self.events.put(("call", lambda _r: self._set_profile(pid, state=text), None))
+
+        def work():
+            try:
+                return shopee_signup.fill_email_otp(port, code, notify), None
+            except Exception as error:
+                return None, f"OTP {code}: {error}"
+
+        def done(outcome):
+            message, error = outcome
+            used = ",".join(filter(None, [rec.get("otp_used", ""), code]))
+            rec["otp_used"] = used               # mã đã thử thì không dùng lại, kể cả khi lỗi
+            if message:
+                rec.update(status=f"✅ {message}")
+                self._set_profile(pid, state=f"✅ {message}")
+                self.log(f"{name}: {message} ({info['email']}, OTP {code})")
+            else:
+                rec.update(status=f"Lỗi OTP email: {error}")
+                self._set_profile(pid, state=f"Lỗi OTP email: {error}"[:60])
+                self.log(f"{name}: điền OTP email lỗi – {error}", "error")
+            self._render_history(rec)
+            save_email_history(self.email_data)
+        self.run_bg(work, done, f"OTP email {name}")
+
+    def on_copy_email_history(self, header=False):
+        cols = self._history_cols()
+        rows = self._history_rows(all_if_empty=bool(self.history_cols_sel))
+        if not rows:
+            self.log("Bôi chọn dòng (kéo chuột / Ctrl / Shift / Ctrl+A) hoặc bấm tiêu đề cột rồi Ctrl+C.")
+            return "break"
+        self._copy_history(rows, cols, header)
+        return "break"
+
+    def _history_popup(self, event):
+        row = self.etree.identify_row(event.y)
+        col_id = self.etree.identify_column(event.x)
+        if row and row not in self.etree.selection():
+            self.etree.selection_set(row)
+        col = None
+        if col_id.startswith("#") and col_id[1:].isdigit():
+            n = int(col_id[1:]) - 1
+            if 0 <= n < len(self.HISTORY_COLS):
+                col = self.HISTORY_COLS[n]
+        rows = self._history_rows()
+        all_rows = list(self.etree.get_children())
+        menu = tk.Menu(self, tearoff=0)
+        menu.add_command(label=f"Copy {len(rows)} dòng đã chọn", state="normal" if rows else "disabled",
+                         command=lambda: self._copy_history(rows, self._history_cols()))
+        menu.add_command(label=f"Copy {len(rows)} dòng đã chọn (kèm tiêu đề)", state="normal" if rows else "disabled",
+                         command=lambda: self._copy_history(rows, self._history_cols(), header=True))
+        if col:
+            head = self.HISTORY_HEADS[self.HISTORY_COLS.index(col)]
+            menu.add_separator()
+            menu.add_command(label=f"Copy cột '{head}' của dòng đã chọn", state="normal" if rows else "disabled",
+                             command=lambda: self._copy_history(rows, [col]))
+            menu.add_command(label=f"Copy cả cột '{head}' ({len(all_rows)} dòng)",
+                             command=lambda: self._copy_history(all_rows, [col]))
+        menu.add_separator()
+        menu.add_command(label=f"Copy toàn bảng ({len(all_rows)} dòng, kèm tiêu đề)",
+                         command=lambda: self._copy_history(all_rows, list(self.HISTORY_COLS), header=True))
+        menu.add_command(label="Chọn tất cả dòng (Ctrl+A)", command=lambda: self.etree.selection_set(all_rows))
+        if self.history_cols_sel:
+            menu.add_command(label="Bỏ chọn cột (Esc)", command=lambda: self._select_history_col(None))
+        self.theme.style_menu(menu)
+        menu.tk_popup(event.x_root, event.y_root)
+
+    def on_clear_email_history(self):
+        history = self.email_data["history"]
+        if not history:
+            self.log("Lịch sử email đang trống.")
+            return
+        if any(r.get("status") == "Đang chạy…" for r in history) or self.email_reserved:
+            messagebox.showinfo("Đang chạy", "Đợi các profile gắn email xong rồi hãy xoá lịch sử.", parent=self)
+            return
+        used = sorted({r["email"] for r in history if r.get("used")})
+        answer = messagebox.askyesnocancel(
+            "Xoá toàn bộ lịch sử",
+            f"Xoá {len(history)} dòng lịch sử email?\n\n"
+            f"• Yes: xoá bảng nhưng VẪN NHỚ {len(used)} email đã dùng (không cấp lại cho tài khoản khác).\n"
+            f"• No: xoá hết, {len(used)} email đã dùng sẽ được cấp lại như email mới.\n"
+            "• Cancel: không xoá.", icon="warning", parent=self)
+        if answer is None:
+            return
+        if answer:
+            known = {e.lower() for e in self.email_data["used"]}
+            self.email_data["used"] += [e for e in used if e.lower() not in known]
+        else:
+            self.email_data["used"] = []
+        self.email_data["history"] = []
+        self.etree.delete(*self.etree.get_children())
+        save_email_history(self.email_data)
+        self._update_email_info()
+        self.log(f"Đã xoá {len(history)} dòng lịch sử email"
+                 + (f", vẫn nhớ {len(used)} email đã dùng." if answer else ", các email được cấp lại."))
+
+    def on_delete_email_history(self):
+        ids = set(self.etree.selection())
+        if not ids:
+            return
+        if not messagebox.askyesno("Xoá lịch sử", f"Xoá {len(ids)} dòng lịch sử?\nEmail của các dòng này sẽ được "
+                                                  "coi là CHƯA dùng và có thể cấp lại cho tài khoản khác.",
+                                   icon="warning", parent=self):
+            return
+        self.email_data["history"] = [r for r in self.email_data["history"] if r["id"] not in ids]
+        for i in ids:
+            self.etree.delete(i)
+        save_email_history(self.email_data)
+        self._update_email_info()
 
     # ------------------------------------------------------------ helpers
     def log(self, text, tag=None):
@@ -1613,6 +2219,9 @@ class OtpWindow(tk.Toplevel):
         menu.add_command(label=self._status("🔢 Điền mã OTP"), command=self.on_fill_otp)
         menu.add_command(label=self._status("✅ Next + mật khẩu + Sign Up"), command=self.on_finish_selected)
         menu.add_separator()
+        menu.add_command(label=self._status("📧 Gắn email (lấy username)"), command=self.on_add_email_selected)
+        menu.add_command(label=self._status("🔑 Điền OTP email (đọc từ Outlook)"), command=self.on_email_otp_selected)
+        menu.add_separator()
         groups = tk.Menu(menu, tearoff=0)
         for name in self.groups:
             groups.add_command(label=name, command=lambda n=name: self.on_move_group(n))
@@ -2211,8 +2820,27 @@ class OtpWindow(tk.Toplevel):
         def done(_r):
             self._set_profile(pid, state="🎉 Đã đăng ký + đăng nhập")
             self.log(f"🎉 {name}: đăng ký xong và đã đăng nhập.")
+            if self.autoemail_var.get():
+                self._auto_email(pid)
         self._set_profile(pid, state="Đang bấm Next…")
         self.run_bg(lambda: shopee_signup.finish_signup(port, password, notify), done, f"Hoàn tất {name}")
+
+    def _auto_email(self, pid):
+        """Tự gắn email cho profile vừa Sign Up xong (bỏ qua nếu profile đã có email)."""
+        pr = self.profiles.get(pid)
+        if not pr or not pr.get("port"):
+            return
+        if pid in self._profiles_with_email():
+            self.log(f"{pr['name']}: đã có email, bỏ qua tự gắn email.")
+            return
+        if not self._free_emails():
+            self.log(f"⚠ {pr['name']}: hết email trong kho, không tự gắn được. Dán thêm ở tab Gắn email Shopee.",
+                     "error")
+            return
+        self.log(f"{pr['name']}: tự gắn email sau Sign Up – mở trang Add Email Address trong profile, "
+                 "tool chờ tối đa 2 phút…")
+        # Đợi Shopee chuyển trang sau đăng ký rồi mới vào trang email.
+        self.after(3000, lambda: self._start_email_jobs([pr]))
 
     def on_close_profiles(self):
         targets = [p for p in self.profiles.values() if p.get("state") != "Đã đóng"]

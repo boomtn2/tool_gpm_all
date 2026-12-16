@@ -9,6 +9,7 @@ Dùng:  python outlook_login.py accounts.txt
 Trong lúc chạy đừng dùng chuột/bàn phím: cửa sổ đăng nhập Microsoft phải được bấm và gõ trực tiếp.
 """
 
+import json
 import os
 import re
 import subprocess
@@ -31,7 +32,11 @@ def parse_accounts(text):
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
-        parts = [p for p in re.split(r"[|\t;,]|\s+", line, maxsplit=1) if p is not None]
+        sep = "\t" if "\t" in line else "|" if "|" in line else None
+        if sep:                     # copy từ Google Sheets / email|pass: cột 1 = email, cột 2 = mật khẩu, bỏ các cột sau
+            parts = [p.strip() for p in line.split(sep) if p.strip()][:2]
+        else:
+            parts = [p for p in re.split(r"[|;,]|\s+", line, maxsplit=1) if p is not None]
         if len(parts) < 2 or "@" not in parts[0] or not parts[1].strip():
             raise ValueError(f"Dòng không đúng dạng email|mật khẩu: {line}")
         accounts.append((parts[0].strip(), parts[1].strip()))
@@ -97,6 +102,45 @@ def login(email, password, notify=print, timeout=180):
     if re.search(r"already been added", reason, re.I):
         return True, "Đã có sẵn trong Outlook"
     return False, _vi_result(reason)
+
+
+OTP_SCRIPT_NAME = "outlook_otp.ps1"
+
+
+def read_shopee_otps(wants, timeout=30, notify=print):
+    """Đọc mã OTP Shopee cho NHIỀU email một lượt từ hộp thư chung "Tất cả tài khoản" của Outlook mới.
+    wants: [{"email", "since" (phút trong ngày, -1 = không lọc), "exclude": [mã đã dùng]}].
+    Mỗi thư OTP được mở ra để đọc dòng "Tới:" -> gán mã cho đúng email nhận.
+    Trả (dict email_thường -> mã, lỗi_hoặc_None)."""
+    script = _script_path().with_name(OTP_SCRIPT_NAME)
+    env = dict(os.environ, OLK_WANT=json.dumps([{"email": w["email"], "since": int(w.get("since", -1)),
+                                                  "exclude": list(w.get("exclude", []))} for w in wants]))
+    cmd = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script),
+           "-TimeoutSec", str(int(timeout))]
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    proc = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                            encoding="utf-8", errors="replace", creationflags=flags)
+    codes, reason = {}, None
+    for line in proc.stdout:
+        line = line.strip()
+        if line.startswith("OTP: "):
+            parts = line[5:].split()
+            if len(parts) == 2:
+                codes[parts[0].lower()] = parts[1]
+        elif line.startswith("RESULT: FAIL "):
+            reason = line[13:]
+        elif line.startswith("STATUS: ") or line.startswith("RESULT: "):
+            pass
+        elif line:
+            notify(line)
+    proc.wait()
+    if codes or not reason:
+        return codes, None
+    if re.search(r"Outlook is not open", reason, re.I):
+        return codes, "Outlook chưa mở"
+    if re.search(r"no new Shopee OTP mail", reason, re.I):
+        return codes, None                      # chưa có thư: không phải lỗi, sẽ thử lại
+    return codes, reason
 
 
 def main(argv):

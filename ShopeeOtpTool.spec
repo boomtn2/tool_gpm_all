@@ -1,7 +1,7 @@
 # -*- mode: python ; coding: utf-8 -*-
 from PyInstaller.utils.hooks import collect_all
 
-datas = [('outlook_login.ps1', '.')]
+datas = [('outlook_login.ps1', '.'), ('outlook_otp.ps1', '.')]
 binaries = []
 hiddenimports = []
 tmp_ret = collect_all('playwright')
