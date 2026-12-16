@@ -463,6 +463,68 @@ def choose_sms(port, notify=_noop, timeout=CAPTCHA_WAIT):
     return False
 
 
+OTP_NEXT_BUTTON = "button[aria-label='Submit OTP to continue registration']"
+PASSWORD_INPUT = "input[name='password']"
+SIGN_UP_TEXT = re.compile(r"^\s*Sign Up\s*$", re.I)
+_PASSWORD_RE = re.compile(r"^[!-~]{8,16}$")       # chữ, số và dấu câu ASCII thường dùng
+
+
+def password_problem(password):
+    """Kiểm tra mật khẩu theo luật Shopee. Trả câu báo lỗi, hoặc None nếu hợp lệ."""
+    if not password:
+        return "Chưa nhập mật khẩu đăng ký."
+    if not _PASSWORD_RE.match(password):
+        return "Mật khẩu phải dài 8-16 ký tự, chỉ gồm chữ, số và dấu câu thông dụng (không dấu cách, không tiếng Việt)."
+    if not re.search(r"[a-z]", password) or not re.search(r"[A-Z]", password):
+        return "Mật khẩu cần ít nhất 1 chữ thường và 1 chữ HOA."
+    return None
+
+
+def finish_signup(port, password, notify=_noop, timeout=60):
+    """Sau khi đã điền OTP: bấm Next, nhập mật khẩu rồi bấm Sign Up (Shopee tự đăng nhập luôn)."""
+    problem = password_problem(password)
+    if problem:
+        raise GPMError(problem)
+    api = _playwright_api()
+    deadline = time.monotonic() + timeout
+    try:
+        with _session(port) as page:
+            # 1. Bấm Next của bước OTP (có khi Shopee tự sang bước mật khẩu thì bỏ qua).
+            clicked = False
+            while not _visible(page.locator(PASSWORD_INPUT)):
+                if time.monotonic() > deadline:
+                    raise GPMError("Không thấy nút Next sau OTP hoặc bước đặt mật khẩu.")
+                buttons = _visible(page.locator(OTP_NEXT_BUTTON))
+                if buttons and buttons[0].is_enabled() and not clicked:
+                    buttons[0].click()
+                    clicked = True
+                    notify("Đã bấm Next, chờ bước đặt mật khẩu…")
+                time.sleep(0.5)
+            # 2. Nhập mật khẩu.
+            box = _visible(page.locator(PASSWORD_INPUT))[0]
+            box.click()
+            box.fill("")
+            box.type(password, delay=80)
+            notify("Đã nhập mật khẩu, đang bấm Sign Up…")
+            # 3. Bấm Sign Up khi Shopee mở khoá nút.
+            submit = page.locator("form").filter(has=page.locator(PASSWORD_INPUT)) \
+                .locator("button", has_text=SIGN_UP_TEXT).first
+            until = time.monotonic() + 10
+            while submit.is_disabled() and time.monotonic() < until:
+                time.sleep(0.3)
+            if submit.is_disabled():
+                raise GPMError("Nút Sign Up vẫn bị khoá: Shopee không nhận mật khẩu này.")
+            submit.click()
+            # 4. Chờ rời bước mật khẩu = đăng ký + đăng nhập xong.
+            while time.monotonic() < deadline + 30:
+                if SIGNUP_PATH not in page.url or not _visible(page.locator(PASSWORD_INPUT)):
+                    return True
+                time.sleep(1)
+            raise GPMError("Đã bấm Sign Up nhưng trang chưa chuyển, kiểm tra trong trình duyệt.")
+    except api.Error as error:
+        raise GPMError(f"Lỗi khi hoàn tất đăng ký: {error}") from error
+
+
 def fill_otp(port, code, timeout=60):
     """Đợi ô nhập OTP xuất hiện (sau khi người dùng giải captcha) rồi điền mã."""
     api = _playwright_api()

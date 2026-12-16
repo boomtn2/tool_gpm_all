@@ -685,6 +685,8 @@ class OtpWindow(tk.Toplevel):
                        ("📱 Điền số profile đã chọn", self.on_fill_selected),
                        ("🔢 Điền mã OTP", self.on_fill_otp)),
              lambda row: ttk.Checkbutton(row, text="Tự điền OTP khi có mã", variable=self.autofill_var)),
+            ("Hoàn tất:", (("✅ Next + mật khẩu + Sign Up", self.on_finish_selected),),
+             self._make_finish_box),
             ("Copy:", (("📋 Copy SĐT", lambda: self.on_copy_profile_field("phone_local")),
                        ("📋 Copy OTP", lambda: self.on_copy_profile_field("code")),
                        ("📋 Copy profile", self.on_copy_profile_names)),
@@ -714,8 +716,8 @@ class OtpWindow(tk.Toplevel):
                 button.pack(side=tk.LEFT, padx=(0, 4))
             if extra:
                 extra(row).pack(side=tk.LEFT, padx=(8, 0))
-        # Hàng "Điền" và "Copy" luôn hiện; các hàng quản lý còn lại thu gọn được ở giao diện tối.
-        self.management_controls = [w for w in bot.grid_slaves() if int(w.grid_info()["row"]) > 1]
+        # Hàng "Điền", "Hoàn tất" và "Copy" luôn hiện; các hàng quản lý còn lại thu gọn được ở giao diện tối.
+        self.management_controls = [w for w in bot.grid_slaves() if int(w.grid_info()["row"]) > 2]
         self.management_toggle = ttk.Button(bot.grid_slaves(row=0, column=1)[0],
                                             command=lambda: self._show_management(not self.management_open))
         self.profiles = {}          # profile_id -> {"id","name","port","state","order_id","slot"}
@@ -1175,6 +1177,7 @@ class OtpWindow(tk.Toplevel):
         self.settings["net_mode"] = netmode.get_mode()
         self.settings.update(api_proxy_kind=self.api_proxy_kind_var.get(), api_proxy_type=self.api_proxy_type_var.get(),
                              api_proxy=self.api_proxy_var.get().strip())
+        self.settings.update(auto_finish=self.autofinish_var.get(), signup_password=self.password_var.get())
         self.settings.update(proxy_mode=self.proxy_mode_var.get(), proxy=self.proxy_var.get().strip(),
                              proxy_list=self.proxy_text.get("1.0", "end").strip())
         self.settings.update(provider=self.provider, server=self.server, country=self.country, country_name=self.country_name,
@@ -1429,6 +1432,7 @@ class OtpWindow(tk.Toplevel):
         menu = tk.Menu(self, tearoff=0)
         menu.add_command(label=self._status(f"📱 Điền số ({count} profile)"), command=self.on_fill_selected)
         menu.add_command(label=self._status("🔢 Điền mã OTP"), command=self.on_fill_otp)
+        menu.add_command(label=self._status("✅ Next + mật khẩu + Sign Up"), command=self.on_finish_selected)
         menu.add_separator()
         groups = tk.Menu(menu, tearoff=0)
         for name in self.groups:
@@ -1971,9 +1975,65 @@ class OtpWindow(tk.Toplevel):
         self.log(f"Đang điền mã {code} vào '{name}'…")
 
         def done(_r):
-            self.log(f"Đã điền mã {code} vào '{name}'. Làm tiếp các bước còn lại trong trình duyệt.")
             self._set_profile(pid, state="✅ Đã điền OTP")
+            if self.autofinish_var.get():
+                self.log(f"Đã điền mã {code} vào '{name}', đang tự hoàn tất đăng ký…")
+                self._finish_for(pid, name, port)
+            else:
+                self.log(f"Đã điền mã {code} vào '{name}'. Làm tiếp các bước còn lại trong trình duyệt.")
         self.run_bg(lambda: shopee_signup.fill_otp(port, code), done, f"Điền mã {name}")
+
+    def _make_finish_box(self, row):
+        box = ttk.Frame(row)
+        self.autofinish_var = tk.BooleanVar(value=self.settings.get("auto_finish", False))
+        ttk.Checkbutton(box, text="Tự hoàn tất sau khi điền OTP", variable=self.autofinish_var,
+                        command=self._save_settings).pack(side=tk.LEFT)
+        ttk.Label(box, text="Mật khẩu:").pack(side=tk.LEFT, padx=(10, 4))
+        self.password_var = tk.StringVar(value=self.settings.get("signup_password", ""))
+        entry = ttk.Entry(box, textvariable=self.password_var, width=18, show="•")
+        entry.pack(side=tk.LEFT)
+        entry.bind("<FocusOut>", lambda e: self._save_settings())
+        shown = tk.BooleanVar(value=False)
+        ttk.Checkbutton(box, text="Hiện", variable=shown,
+                        command=lambda: entry.configure(show="" if shown.get() else "•")).pack(side=tk.LEFT, padx=4)
+        return box
+
+    def _check_password(self):
+        problem = shopee_signup.password_problem(self.password_var.get())
+        if problem:
+            self.log(f"⚠ {problem}")
+        return problem is None
+
+    def on_finish_selected(self):
+        ids = list(self.ptree.selection())
+        if not ids:
+            messagebox.showinfo("Chưa chọn", "Chọn profile đã điền OTP trong bảng profile.", parent=self)
+            return
+        problem = shopee_signup.password_problem(self.password_var.get())
+        if problem:
+            messagebox.showwarning("Mật khẩu", problem, parent=self)
+            return
+        self._save_settings()
+        for p in self._profile_targets(ids):
+            if p.get("port"):
+                self._finish_for(p["id"], p["name"], p["port"])
+            else:
+                self.log(f"{p['name']}: profile chưa mở.")
+
+    def _finish_for(self, pid, name, port):
+        if not self._check_password():
+            self._set_profile(pid, state="⚠ Chưa có mật khẩu hợp lệ")
+            return
+        password = self.password_var.get()
+
+        def notify(text):
+            self.events.put(("call", lambda _r: self._set_profile(pid, state=text), None))
+
+        def done(_r):
+            self._set_profile(pid, state="🎉 Đã đăng ký + đăng nhập")
+            self.log(f"🎉 {name}: đăng ký xong và đã đăng nhập.")
+        self._set_profile(pid, state="Đang bấm Next…")
+        self.run_bg(lambda: shopee_signup.finish_signup(port, password, notify), done, f"Hoàn tất {name}")
 
     def on_close_profiles(self):
         targets = [p for p in self.profiles.values() if p.get("state") != "Đã đóng"]

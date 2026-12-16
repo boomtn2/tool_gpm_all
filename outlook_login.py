@@ -1,0 +1,80 @@
+"""Tự thêm tài khoản Hotmail/Outlook vào ứng dụng Outlook mới trên Windows (olk.exe).
+
+Luồng (do outlook_login.ps1 làm): Settings > Accounts > Add account -> nhập email -> Continue ->
+chờ "Adding account..." -> cửa sổ đăng nhập Microsoft: nếu hỏi "Verify your email" thì chọn
+"Use your password instead" -> nhập mật khẩu -> Sign in -> Done.
+
+Dùng:  python outlook_login.py accounts.txt
+       mỗi dòng: email|mật khẩu   hoặc   email<TAB>mật khẩu   (dòng trống / bắt đầu bằng # bỏ qua)
+Trong lúc chạy đừng dùng chuột/bàn phím: cửa sổ đăng nhập Microsoft phải được bấm và gõ trực tiếp.
+"""
+
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+SCRIPT_NAME = "outlook_login.ps1"
+
+
+def _script_path():
+    # Khi đóng gói PyInstaller, file .ps1 nằm trong thư mục giải nén tạm (sys._MEIPASS).
+    base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+    return base / SCRIPT_NAME
+
+
+def parse_accounts(text):
+    """Đọc danh sách tài khoản: 'email|pass' hoặc 'email<TAB>pass' (cũng nhận ';' ',' và khoảng trắng)."""
+    accounts = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = [p for p in re.split(r"[|\t;,]|\s+", line, maxsplit=1) if p is not None]
+        if len(parts) < 2 or "@" not in parts[0] or not parts[1].strip():
+            raise ValueError(f"Dòng không đúng dạng email|mật khẩu: {line}")
+        accounts.append((parts[0].strip(), parts[1].strip()))
+    return accounts
+
+
+def login(email, password, notify=print, timeout=180):
+    """Thêm 1 tài khoản vào Outlook. Trả (ok, thông báo). notify(text) nhận các bước đang làm."""
+    env = dict(os.environ, OLK_PASSWORD=password)   # mật khẩu qua biến môi trường, không lộ trên dòng lệnh
+    cmd = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(_script_path()),
+           "-Email", email, "-TimeoutSec", str(timeout)]
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    proc = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            text=True, encoding="utf-8", errors="replace", creationflags=flags)
+    result = None
+    for line in proc.stdout:
+        line = line.strip()
+        if line.startswith("STATUS: "):
+            notify(line[8:])
+        elif line.startswith("RESULT: "):
+            result = line[8:]
+        elif line:
+            notify(line)
+    proc.wait()
+    if result and result.startswith("OK"):
+        return True, "Đăng nhập thành công"
+    return False, (result[5:] if result and result.startswith("FAIL ") else result) or f"script exit {proc.returncode}"
+
+
+def main(argv):
+    if len(argv) != 2:
+        print(__doc__)
+        return 2
+    accounts = parse_accounts(Path(argv[1]).read_text(encoding="utf-8-sig"))
+    ok_count = 0
+    for i, (email, password) in enumerate(accounts, 1):
+        print(f"[{i}/{len(accounts)}] {email}")
+        ok, msg = login(email, password, notify=lambda t: print(f"    {t}"))
+        ok_count += ok
+        print(f"    {'OK' if ok else 'LỖI'}: {msg}")
+    print(f"Xong: {ok_count}/{len(accounts)} tài khoản đăng nhập được.")
+    return 0 if ok_count == len(accounts) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
