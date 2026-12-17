@@ -26,20 +26,26 @@ def _script_path():
 
 
 def parse_accounts(text):
-    """Đọc danh sách tài khoản: 'email|pass' hoặc 'email<TAB>pass' (cũng nhận ';' ',' và khoảng trắng)."""
+    """Đọc danh sách tài khoản, mỗi dòng trả về (email, mật khẩu, mail_xác_thực).
+
+    Cột 1 = email, cột 2 = mật khẩu, cột 3 (nếu có) = email xác thực (nơi Microsoft gửi mã).
+    Nhận 'email|pass|verify', 'email<TAB>pass<TAB>verify' (copy từ Google Sheets), ';' ',' hoặc
+    khoảng trắng ngăn cách. Mail xác thực có thể bỏ trống.
+    """
     accounts = []
     for raw in text.splitlines():
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
         sep = "\t" if "\t" in line else "|" if "|" in line else None
-        if sep:                     # copy từ Google Sheets / email|pass: cột 1 = email, cột 2 = mật khẩu, bỏ các cột sau
-            parts = [p.strip() for p in line.split(sep) if p.strip()][:2]
+        if sep:                     # cột 1 = email, cột 2 = mật khẩu, cột 3 = mail xác thực
+            parts = [p.strip() for p in line.split(sep) if p.strip()][:3]
         else:
-            parts = [p for p in re.split(r"[|;,]|\s+", line, maxsplit=1) if p is not None]
-        if len(parts) < 2 or "@" not in parts[0] or not parts[1].strip():
-            raise ValueError(f"Dòng không đúng dạng email|mật khẩu: {line}")
-        accounts.append((parts[0].strip(), parts[1].strip()))
+            parts = [p.strip() for p in re.split(r"[|;,]|\s+", line) if p.strip()][:3]
+        if len(parts) < 2 or "@" not in parts[0] or not parts[1]:
+            raise ValueError(f"Dòng không đúng dạng email  mật khẩu  [mail xác thực]: {line}")
+        verify = parts[2] if len(parts) >= 3 and "@" in parts[2] else ""
+        accounts.append((parts[0], parts[1], verify))
     return accounts
 
 
@@ -149,7 +155,7 @@ def main(argv):
         return 2
     accounts = parse_accounts(Path(argv[1]).read_text(encoding="utf-8-sig"))
     ok_count = 0
-    for i, (email, password) in enumerate(accounts, 1):
+    for i, (email, password, _verify) in enumerate(accounts, 1):
         print(f"[{i}/{len(accounts)}] {email}")
         ok, msg = login(email, password, notify=lambda t: print(f"    {t}"))
         ok_count += ok

@@ -34,6 +34,7 @@ PROVIDERS = {
 import netmode
 from gpm.client import GPMClient, GPMError
 from gpm.gpm_profile import place_window, running_profile_ports
+import hotmail_web
 import outlook_login
 import shopee_signup
 import ui_theme
@@ -404,6 +405,8 @@ class OtpWindow(tk.Toplevel):
             self._render_profile(pid)
         for email, acc in self.outlook_accounts.items():
             self._outlook_set(email, acc["state"])
+            if acc.get("web"):
+                self._outlook_web_set(email, acc["web"])
         self._restripe(self.ptree)
         self._restripe(self.tree)
         self.tree.tag_configure("closed", foreground=c("#888"))
@@ -706,6 +709,7 @@ class OtpWindow(tk.Toplevel):
         self.email_info_var = tk.StringVar()      # "Kho: N email · còn dùng được: M" (cập nhật ở mục Gắn email)
         self.autoemail_var = tk.BooleanVar(value=self.settings.get("auto_email", False))
         self.autoemailotp_var = tk.BooleanVar(value=self.settings.get("auto_email_otp", False))
+        self.autoemailotpweb_var = tk.BooleanVar(value=self.settings.get("auto_email_otp_web", False))
         self.outlook_lock = threading.Lock()     # mỗi lúc chỉ 1 tác vụ điều khiển ứng dụng Outlook
         self.email_otp_pending = {}              # profile_id -> thông tin chờ OTP email
         self.email_otp_mutex = threading.Lock()
@@ -719,7 +723,8 @@ class OtpWindow(tk.Toplevel):
             ("Hoàn tất:", (("✅ Next + mật khẩu + Sign Up", self.on_finish_selected),),
              self._make_finish_box),
             ("Gắn email:", (("📧 Gắn email cho profile đã chọn", self.on_add_email_selected),
-                            ("🔑 Điền OTP email", self.on_email_otp_selected),
+                            ("🔑 Điền OTP email (Outlook)", self.on_email_otp_selected),
+                            ("🌐 Điền OTP email (mail web)", self.on_email_otp_web_selected),
                             ("📜 Xem lịch sử email", lambda: self._show_page("email"))),
              self._make_auto_email_box),
             ("Copy:", (("📋 Copy SĐT", lambda: self.on_copy_profile_field("phone_local")),
@@ -861,8 +866,8 @@ class OtpWindow(tk.Toplevel):
 
         top = ttk.Frame(fout)
         top.pack(fill=tk.X, padx=6, pady=(6, 2))
-        ttk.Label(top, text="Dán tài khoản, mỗi dòng: email|mật khẩu  hoặc  email<Tab>mật khẩu "
-                            "(copy thẳng 2 cột từ Google Sheets được)").pack(side=tk.LEFT)
+        ttk.Label(top, text="Dán tài khoản, mỗi dòng: email  mật khẩu  [mail xác thực]  "
+                            "(Tab hoặc | ngăn cách; cột 3 = mail nhận mã OTP, có thể bỏ trống)").pack(side=tk.LEFT)
         box = ttk.Frame(fout)
         box.pack(fill=tk.X, padx=6)
         self.outlook_text = tk.Text(box, height=5, width=60, font=("Consolas", 9), wrap="none")
@@ -882,6 +887,7 @@ class OtpWindow(tk.Toplevel):
                                            state="disabled")
         self.outlook_stop_btn.pack(side=tk.LEFT, padx=(0, 4))
         ttk.Button(row, text="🗑 Xoá dòng đã chọn", command=self.on_outlook_remove).pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Button(row, text="📦 Chuyển vào kho gắn email", command=self.on_outlook_to_pool).pack(side=tk.LEFT, padx=(0, 4))
         ttk.Button(row, text="📋 Copy email", command=self.on_outlook_copy).pack(side=tk.LEFT, padx=(0, 4))
         ttk.Label(row, text="Chờ tối đa (giây):").pack(side=tk.LEFT, padx=(10, 4))
         self.outlook_timeout_var = tk.IntVar(value=int(self.settings.get("outlook_timeout", 180)))
@@ -895,25 +901,315 @@ class OtpWindow(tk.Toplevel):
 
         mid = ttk.Frame(fout)
         mid.pack(fill=tk.X, padx=6, pady=(2, 6))
-        self.otree = ttk.Treeview(mid, columns=("email", "state"), show="headings", height=6, selectmode="extended")
+        self.otree = ttk.Treeview(mid, columns=("email", "state", "web"), show="headings", height=6,
+                                  selectmode="extended")
         self.otree.heading("email", text="Email")
-        self.otree.heading("state", text="Trạng thái")
-        self.otree.column("email", width=280, anchor="w")
-        self.otree.column("state", width=520, anchor="w")
+        self.otree.heading("state", text="Ứng dụng Outlook")
+        self.otree.heading("web", text="Web (GPM Hotmail)")
+        self.otree.column("email", width=260, anchor="w")
+        self.otree.column("state", width=300, anchor="w")
+        self.otree.column("web", width=300, anchor="w")
         self.otree.bind("<Delete>", lambda e: self.on_outlook_remove())
         self.otree.bind("<Control-c>", lambda e: self.on_outlook_copy())
+        self.otree.bind("<Control-a>",
+                        lambda e: (self.otree.selection_set(self.otree.get_children()), "break")[1])
+        self._enable_drag_select(self.otree)
         otsb = ttk.Scrollbar(mid, orient=tk.VERTICAL, command=self.otree.yview)
         self.otree.configure(yscrollcommand=otsb.set)
         self.otree.pack(side=tk.LEFT, fill=tk.X, expand=True)
         otsb.pack(side=tk.LEFT, fill=tk.Y)
+        self._build_outlook_web(fout)
         return fout
+
+    # ------------------------------------------------------------ đăng nhập web trên GPM "Hotmail"
+    def _build_outlook_web(self, fout):
+        """Đăng nhập nhiều mail trên web trong profile GPM "Hotmail", mỗi mail một cửa sổ phiên riêng,
+        tất cả nằm trên màn hình ảo "Hotmail"."""
+        self.web_running = False
+        self.web_stop = threading.Event()
+        self.web_tool_moved = False
+        ttk.Separator(fout).pack(fill=tk.X, padx=6, pady=(2, 4))
+        row = ttk.Frame(fout)
+        row.pack(fill=tk.X, padx=6, pady=(0, 2))
+        ttk.Label(row, text="Web:").pack(side=tk.LEFT, padx=(0, 4))
+        self.web_run_btn = self._accent(ttk.Button(row, text="🌐 Đăng nhập web (GPM Hotmail)",
+                                                   command=self.on_web_login))
+        self.web_run_btn.pack(side=tk.LEFT, padx=(0, 4))
+        self.web_stop_btn = ttk.Button(row, text="⏹ Dừng", command=self.on_web_stop, state="disabled")
+        self.web_stop_btn.pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Button(row, text="✖ Đóng cửa sổ web đã chọn", command=self.on_web_close).pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Label(row, text="Cùng lúc:").pack(side=tk.LEFT, padx=(10, 4))
+        self.web_parallel_var = tk.IntVar(value=int(self.settings.get("web_parallel", 4)))
+        ttk.Spinbox(row, from_=1, to=12, width=4, textvariable=self.web_parallel_var).pack(side=tk.LEFT)
+        row2 = ttk.Frame(fout)
+        row2.pack(fill=tk.X, padx=6, pady=(2, 2))
+        ttk.Label(row2, text="Màn hình ảo:").pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Button(row2, text="🖥 Sang màn hình Hotmail", command=self.on_web_goto_desktop).pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Button(row2, text="🏠 Về màn hình chính", command=self.on_web_back_desktop).pack(side=tk.LEFT, padx=(0, 4))
+        self.web_follow_var = tk.BooleanVar(value=bool(self.settings.get("web_follow", True)))
+        ttk.Checkbutton(row2, text="Mang cửa sổ tool theo", variable=self.web_follow_var,
+                        command=lambda: self._save_setting("web_follow", self.web_follow_var.get())).pack(side=tk.LEFT, padx=(6, 0))
+        row3 = ttk.Frame(fout)
+        row3.pack(fill=tk.X, padx=6, pady=(2, 2))
+        ttk.Label(row3, text="Đổi mật khẩu:").pack(side=tk.LEFT, padx=(0, 4))
+        self.web_change_btn = ttk.Button(row3, text="🔑 Đổi mật khẩu mail đã chọn",
+                                         command=self.on_web_change_password)
+        self.web_change_btn.pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Label(row3, text="MK mới:").pack(side=tk.LEFT, padx=(8, 2))
+        self.web_newpw_var = tk.StringVar()
+        self.web_newpw_entry = ttk.Entry(row3, textvariable=self.web_newpw_var, width=20, show="•")
+        self.web_newpw_entry.pack(side=tk.LEFT)
+        self.web_newpw_show = tk.BooleanVar(value=False)
+        ttk.Checkbutton(row3, text="Hiện", variable=self.web_newpw_show,
+                        command=lambda: self.web_newpw_entry.configure(
+                            show="" if self.web_newpw_show.get() else "•")).pack(side=tk.LEFT, padx=(2, 8))
+        self.web_autochange_var = tk.BooleanVar(value=bool(self.settings.get("web_autochange", False)))
+        ttk.Checkbutton(row3, text="Đổi MK ngay sau khi đăng nhập", variable=self.web_autochange_var,
+                        command=lambda: self._save_setting("web_autochange", self.web_autochange_var.get())).pack(side=tk.LEFT)
+        self._hint(ttk.Label(fout, foreground="#555", wraplength=1000, justify="left",
+                             text="Mở profile GPM tên \"Hotmail\", mỗi mail một cửa sổ phiên riêng (cookie tách biệt) "
+                                  "nên đăng nhập được nhiều mail cùng lúc. Các cửa sổ được đưa sang màn hình ảo "
+                                  "\"Hotmail\" (Win+Ctrl+← / → để qua lại), không che màn hình đang làm. "
+                                  "Microsoft hỏi mã xác thực thì tool tự điền mail xác thực (cột 3) để gửi mã, "
+                                  "rồi tự đọc mã OTP từ sellallmail.com và điền vào. "
+                                  "Đổi mật khẩu chạy sau khi đăng nhập xong; cần đã đăng nhập web (có phiên) và nhập 'MK mới'. "
+                                  "Đóng profile Hotmail thì các phiên này mất, bấm đăng nhập lại."),
+                   row2).pack(anchor="w", padx=8, pady=(0, 6))
+
+    def _save_setting(self, key, value):
+        self.settings[key] = value
+        save_settings(self.settings)
+
+    def _outlook_web_set(self, email, state):
+        acc = self.outlook_accounts.get(email)
+        if acc is None:
+            return
+        acc["web"] = state
+        if self.otree.exists(email):
+            self.otree.set(email, "web", self._status(state))
+
+    def _tool_hwnd(self):
+        import ctypes
+        return ctypes.windll.user32.GetAncestor(self.winfo_id(), 2)   # GA_ROOT
+
+    def on_web_goto_desktop(self):
+        follow = self.web_follow_var.get()
+        hwnd = self._tool_hwnd() if follow else None
+
+        def work():
+            hotmail_web.switch_desktop(hwnds=[hwnd] if hwnd else None)
+            return bool(hwnd)
+
+        def done(moved):
+            self.web_tool_moved = self.web_tool_moved or moved
+        self.run_bg(work, done, "Sang màn hình Hotmail")
+
+    def on_web_back_desktop(self):
+        hwnd = self._tool_hwnd()
+
+        def work():
+            hotmail_web.vdesk("move", "main", hwnds=[hwnd])     # tool luôn về màn hình chính
+            hotmail_web.vdesk("switch", "main")
+
+        def done(_r):
+            self.web_tool_moved = False
+        self.run_bg(work, done, "Về màn hình chính")
+
+    def on_web_stop(self):
+        self.web_stop.set()
+        self.web_stop_btn.configure(state="disabled")
+        self.log("Web Hotmail: không mở thêm cửa sổ mới, chờ các cửa sổ đang chạy xong.")
+
+    def on_web_close(self):
+        emails = [e for e in self.otree.selection() if self.outlook_accounts.get(e, {}).get("web_ctx")]
+        if not emails:
+            messagebox.showinfo("Chưa chọn", "Chọn các dòng đã mở cửa sổ web.", parent=self)
+            return
+        items = [(e, self.outlook_accounts[e]["web_port"], self.outlook_accounts[e]["web_ctx"]) for e in emails]
+
+        def work():
+            for _e, port, ctx in items:
+                hotmail_web.close_window(port, ctx)
+
+        def done(_r):
+            for e, _p, _c in items:
+                acc = self.outlook_accounts.get(e)
+                if acc:
+                    acc.pop("web_ctx", None)
+                    acc["web_ok"] = False
+                    self._outlook_web_set(e, "Đã đóng cửa sổ")
+            self.log(f"Web Hotmail: đã đóng {len(items)} cửa sổ.")
+        self.run_bg(work, done, "Đóng cửa sổ web")
+
+    def _web_change_one(self, email, acc, newpw, ui, set_):
+        """Đổi mật khẩu 1 tài khoản đã đăng nhập web (chạy trong luồng nền hiện tại)."""
+        set_("🔑 Đổi mật khẩu…")
+        try:
+            state, msg = hotmail_web.change_password(
+                acc["web_port"], acc.get("web_ctx"), email, acc.get("password", ""), newpw,
+                verify_email=acc.get("verify", ""), timeout=max(90, int(self.outlook_timeout_var.get())),
+                notify=lambda t: set_("🔑 " + t))
+        except Exception as error:                       # noqa: BLE001
+            state, msg = "fail", str(error).splitlines()[0][:150] if str(error) else "lỗi"
+        if state == "ok":
+            acc["password"] = newpw                      # phiên này giờ dùng mật khẩu mới
+        icon = {"ok": "✅ ", "manual": "⚠ "}.get(state, "❌ ")
+
+        def finish():
+            self._outlook_web_set(email, icon + "MK: " + msg)
+            self.log(f"Đổi MK {email}: {msg}", None if state == "ok" else "error")
+        ui(finish)
+        return state == "ok"
+
+    def on_web_change_password(self):
+        """Đổi mật khẩu cho các tài khoản đã đăng nhập web đang chọn (hoặc tất cả)."""
+        if self.web_running:
+            messagebox.showinfo("Đang chạy", "Đang đăng nhập web, chờ xong rồi đổi mật khẩu.", parent=self)
+            return
+        newpw = self.web_newpw_var.get().strip()
+        if not newpw:
+            messagebox.showinfo("Thiếu mật khẩu mới", "Nhập 'MK mới' trước khi đổi mật khẩu.", parent=self)
+            return
+        sel = [e for e in self.otree.selection() if e in self.outlook_accounts]
+        emails = [e for e in (sel or list(self.outlook_accounts))
+                  if self.outlook_accounts[e].get("web_ctx") and self.outlook_accounts[e].get("web_ok")]
+        if not emails:
+            messagebox.showinfo("Chưa sẵn sàng",
+                                "Chưa có tài khoản nào đã đăng nhập web. Bấm '🌐 Đăng nhập web' trước.",
+                                parent=self)
+            return
+        self.web_change_btn.configure(state="disabled")
+        self.log(f"Web Hotmail: đổi mật khẩu {len(emails)} tài khoản.")
+
+        def ui(fn):
+            self.events.put(("call", lambda _r: fn(), None))
+
+        def work():
+            ok = 0
+            for email in emails:
+                acc = self.outlook_accounts.get(email)
+                if not acc:
+                    continue
+                set_ = lambda t, e=email: ui(lambda: self._outlook_web_set(e, t))
+                ok += self._web_change_one(email, acc, newpw, ui, set_)
+            return ok, len(emails)
+
+        def done(result):
+            self.web_change_btn.configure(state="normal")
+            if isinstance(result, tuple):
+                self.log(f"Web Hotmail: đổi mật khẩu xong, {result[0]}/{result[1]} tài khoản.")
+            self.bell()
+        self.run_bg(work, done, "Đổi mật khẩu web")
+
+    def on_web_login(self):
+        if self.web_running:
+            return
+        if self.otree.get_children() == () and self.outlook_text.get("1.0", "end").strip():
+            self.on_outlook_add()
+        selected = [e for e in self.otree.selection() if e in self.outlook_accounts]
+        queue_ = [e for e in (selected or self.otree.get_children())
+                  if selected or not self.outlook_accounts[e].get("web_ok")]
+        if not queue_:
+            self.log("Web Hotmail: không có tài khoản nào cần đăng nhập.")
+            return
+        try:
+            parallel = min(12, max(1, int(self.web_parallel_var.get())))
+            timeout = max(60, int(self.outlook_timeout_var.get()))
+        except (tk.TclError, ValueError):
+            parallel, timeout = 4, 180
+        self._save_setting("web_parallel", parallel)
+        jobs = [(e, self.outlook_accounts[e]["password"]) for e in queue_]
+        old = {e: (self.outlook_accounts[e].get("web_port"), self.outlook_accounts[e].get("web_ctx"))
+               for e in queue_}
+        total_slots = min(len(jobs), 12)
+        self.web_running = True
+        self.web_stop.clear()
+        self.web_run_btn.configure(state="disabled")
+        self.web_stop_btn.configure(state="normal")
+        for e in queue_:
+            self._outlook_web_set(e, "Trong hàng chờ…")
+        self.log(f"Web Hotmail: đăng nhập {len(jobs)} mail, {parallel} cửa sổ cùng lúc.")
+
+        def ui(fn):
+            self.events.put(("call", lambda _r: fn(), None))
+
+        def one(index, email, password, pid, port):
+            if self.web_stop.is_set():
+                ui(lambda: self._outlook_web_set(email, "Đã dừng"))
+                return False
+            set_ = lambda t: ui(lambda: self._outlook_web_set(email, t))
+            old_port, old_ctx = old[email]
+            if old_ctx and old_port == port:            # chạy lại: thay cửa sổ cũ
+                hotmail_web.close_window(port, old_ctx)
+            set_("Mở cửa sổ…")
+            ctx, target = hotmail_web.new_window(port, hotmail_web.slot_bounds(index % total_slots, total_slots))
+            acc = self.outlook_accounts.get(email)
+            verify = acc.get("verify", "") if acc else ""
+            if acc is not None:
+                acc.update(web_ctx=ctx, web_target=target, web_port=port, web_ok=False)
+            try:
+                hotmail_web.move_profile_windows(pid)
+            except GPMError as error:
+                ui(lambda: self.log(f"Web Hotmail: {error}", "error"))
+            state, msg = hotmail_web.login(port, target, email, password, verify_email=verify,
+                                           timeout=timeout, notify=lambda t: set_("… " + t))
+            ok = state == "ok"
+            if acc is not None:
+                acc["web_ok"] = ok
+            icon = {"ok": "✅ ", "manual": "⚠ "}.get(state, "❌ ")
+
+            def finish():
+                self._outlook_web_set(email, icon + msg)
+                self.log(f"Web Hotmail {email}: {msg}", None if ok else "error")
+            ui(finish)
+            # Đổi mật khẩu ngay sau khi đăng nhập xong (nếu bật và đã nhập mật khẩu mới)
+            newpw = self.web_newpw_var.get().strip()
+            if ok and self.web_autochange_var.get() and newpw and acc is not None:
+                self._web_change_one(email, acc, newpw, ui, set_)
+            return ok
+
+        def work():
+            from concurrent.futures import ThreadPoolExecutor
+            try:
+                pid = hotmail_web.find_profile_id()
+                port = hotmail_web.open_profile(pid)
+                hotmail_web.vdesk("ensure")
+                hotmail_web.move_profile_windows(pid)
+            except Exception as error:
+                ui(lambda: [self._outlook_web_set(e, "Chưa chạy") for e, _ in jobs])
+                return str(error) or error.__class__.__name__
+            with ThreadPoolExecutor(max_workers=parallel) as pool:
+                futures = [pool.submit(self._web_job_safe, one, i, e, pw, pid, port, ui)
+                           for i, (e, pw) in enumerate(jobs)]
+                ok_count = sum(1 for f in futures if f.result())
+            return ok_count, len(jobs)
+
+        def done(result):
+            self.web_running = False
+            self.web_run_btn.configure(state="normal")
+            self.web_stop_btn.configure(state="disabled")
+            if isinstance(result, tuple):
+                self.log(f"Web Hotmail: xong, {result[0]}/{result[1]} mail đã vào hộp thư.")
+            else:
+                self.log(f"Web Hotmail: {result}", "error")
+            self.bell()
+        self.run_bg(work, done, "Đăng nhập web Hotmail")
+
+    def _web_job_safe(self, fn, index, email, password, pid, port, ui):
+        try:
+            return fn(index, email, password, pid, port)
+        except Exception as error:
+            msg = str(error).splitlines()[0][:160] if str(error) else error.__class__.__name__
+            ui(lambda: (self._outlook_web_set(email, "❌ " + msg),
+                        self.log(f"Web Hotmail {email}: {msg}", "error")))
+            return False
 
     def _outlook_set(self, email, state):
         acc = self.outlook_accounts.get(email)
         if acc is None:
             return
         acc["state"] = state
-        values = (email, self._status(state))
+        values = (email, self._status(state), self._status(acc.get("web", "")))
         if self.otree.exists(email):
             self.otree.item(email, values=values)
         else:
@@ -931,16 +1227,28 @@ class OtpWindow(tk.Toplevel):
             messagebox.showinfo("Trống", "Dán danh sách tài khoản vào ô trước.", parent=self)
             return
         added = 0
-        self._add_to_email_pool([email for email, _ in accounts])
-        for email, password in accounts:
+        for email, password, verify in accounts:
             old = self.outlook_accounts.get(email)
             if old and old.get("ok"):
+                if verify:
+                    old["verify"] = verify
                 continue
-            self.outlook_accounts[email] = {"password": password, "state": "Chờ đăng nhập", "ok": False}
+            self.outlook_accounts[email] = {"password": password, "verify": verify,
+                                            "state": "Chờ đăng nhập", "ok": False}
             self._outlook_set(email, "Chờ đăng nhập")
             added += 1
         self.outlook_text.delete("1.0", "end")      # không để mật khẩu nằm lại trên màn hình
-        self.log(f"Outlook: thêm {added} tài khoản vào bảng.")
+        self.log(f"Outlook: thêm {added} tài khoản vào bảng. "
+                 f"Dùng '📦 Chuyển vào kho gắn email' nếu muốn gắn các mail này cho Shopee.")
+
+    def on_outlook_to_pool(self):
+        """Đưa các email đang chọn (hoặc tất cả) ở bảng Outlook vào kho gắn email Shopee."""
+        emails = list(self.otree.selection()) or list(self.outlook_accounts)
+        if not emails:
+            messagebox.showinfo("Trống", "Chưa có email nào trong bảng Outlook.", parent=self)
+            return
+        self._add_to_email_pool(emails)
+        self.log(f"Đã chuyển {len(emails)} email sang kho gắn email.")
 
     def on_outlook_remove(self):
         if self.outlook_running:
@@ -1038,14 +1346,17 @@ class OtpWindow(tk.Toplevel):
         row.pack(fill=tk.X, padx=6, pady=(6, 2))
         self._accent(ttk.Button(row, text="📧 Gắn email cho profile đã chọn",
                                 command=self.on_add_email_selected)).pack(side=tk.LEFT, padx=(0, 4))
-        ttk.Button(row, text="🔑 Điền OTP email", command=self.on_email_otp_selected).pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Button(row, text="🔑 Điền OTP email (Outlook)", command=self.on_email_otp_selected).pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Button(row, text="🌐 Điền OTP email (mail web)", command=self.on_email_otp_web_selected).pack(side=tk.LEFT, padx=(0, 4))
         ttk.Button(row, text="📋 Copy vùng đã chọn", command=self.on_copy_email_history).pack(side=tk.LEFT, padx=(0, 4))
         ttk.Button(row, text="🗑 Xoá dòng lịch sử", command=self.on_delete_email_history).pack(side=tk.LEFT, padx=(0, 4))
         ttk.Button(row, text="🧹 Xoá toàn bộ lịch sử", command=self.on_clear_email_history).pack(side=tk.LEFT, padx=(0, 4))
         ttk.Label(row, textvariable=self.email_info_var, foreground="#555").pack(side=tk.LEFT, padx=(10, 0))
         ttk.Checkbutton(row, text="Tự gắn email sau Sign Up", variable=self.autoemail_var,
                         command=self._save_auto_email).pack(side=tk.LEFT, padx=(10, 0))
-        ttk.Checkbutton(row, text="Tự điền OTP email", variable=self.autoemailotp_var,
+        ttk.Checkbutton(row, text="Tự điền OTP email (Outlook)", variable=self.autoemailotp_var,
+                        command=self._save_auto_email).pack(side=tk.LEFT, padx=(8, 0))
+        ttk.Checkbutton(row, text="Tự điền OTP email (mail web GPM)", variable=self.autoemailotpweb_var,
                         command=self._save_auto_email).pack(side=tk.LEFT, padx=(8, 0))
 
         inp = ttk.Frame(fe)
@@ -1226,14 +1537,16 @@ class OtpWindow(tk.Toplevel):
             [e for e in self._free_emails()]
         if ids:
             self.clipboard_clear()
-            self.clipboard_append("\r\n".join(ids))
+            self.clipboard_append("\n".join(ids))  # Tk adds the \r on Windows
             self.log(f"Đã copy {len(ids)} email.")
 
     def _make_auto_email_box(self, row):
         box = ttk.Frame(row)
         ttk.Checkbutton(box, text="Tự gắn email sau Sign Up", variable=self.autoemail_var,
                         command=self._save_auto_email).pack(side=tk.LEFT)
-        ttk.Checkbutton(box, text="Tự điền OTP email (đọc từ Outlook)", variable=self.autoemailotp_var,
+        ttk.Checkbutton(box, text="Tự điền OTP email (Outlook)", variable=self.autoemailotp_var,
+                        command=self._save_auto_email).pack(side=tk.LEFT, padx=(8, 0))
+        ttk.Checkbutton(box, text="Tự điền OTP email (mail web GPM)", variable=self.autoemailotpweb_var,
                         command=self._save_auto_email).pack(side=tk.LEFT, padx=(8, 0))
         ttk.Label(box, textvariable=self.email_info_var, foreground="#777").pack(side=tk.LEFT, padx=(10, 0))
         return box
@@ -1241,6 +1554,7 @@ class OtpWindow(tk.Toplevel):
     def _save_auto_email(self):
         self.settings["auto_email"] = self.autoemail_var.get()
         self.settings["auto_email_otp"] = self.autoemailotp_var.get()
+        self.settings["auto_email_otp_web"] = self.autoemailotpweb_var.get()
         save_settings(self.settings)
 
     def _add_to_email_pool(self, emails):
@@ -1321,8 +1635,11 @@ class OtpWindow(tk.Toplevel):
                 rec.update(username=result["username"], used=result["submitted"], status=result["message"])
                 self._set_profile(pid, state=f"📧 {result['message']}")
                 self.log(f"{pr['name']}: username {result['username'] or '?'} · email {email} · {result['message']}")
-                if result["submitted"] and result["message"].startswith("Đã gửi") and self.autoemailotp_var.get():
-                    self._email_otp_for(pid)
+                if result["submitted"] and result["message"].startswith("Đã gửi"):
+                    if self.autoemailotpweb_var.get():
+                        self._email_otp_web_for(pid)
+                    elif self.autoemailotp_var.get():
+                        self._email_otp_for(pid)
             else:
                 rejected = error.startswith("Shopee không nhận email")   # email hỏng / đã có người dùng
                 rec.update(status=f"Lỗi: {error}", used=rejected)
@@ -1378,10 +1695,10 @@ class OtpWindow(tk.Toplevel):
             lines.append("\t".join(self.HISTORY_HEADS[i] for i in idx))
         for iid in rows:
             values = self.etree.item(iid, "values")
-            lines.append("\t".join(str(values[i]).replace("\t", " ").replace("\n", " ") if i < len(values) else ""
+            lines.append("\t".join(re.sub(r"[\t\r\n]+", " ", str(values[i])) if i < len(values) else ""
                                    for i in idx))
         self.clipboard_clear()
-        self.clipboard_append("\r\n".join(lines))
+        self.clipboard_append("\n".join(lines))  # Tk adds the \r on Windows
         self.log(f"Đã copy {len(rows)} dòng × {len(cols)} cột (dán thẳng vào Excel / Google Sheets).")
 
     def _history_rows(self, all_if_empty=False):
@@ -1410,6 +1727,64 @@ class OtpWindow(tk.Toplevel):
             return
         for pid in pids:
             self._email_otp_for(pid)
+
+    def on_email_otp_web_selected(self):
+        """Như trên nhưng đọc OTP email Shopee từ hộp thư đã đăng nhập trên web (profile GPM Hotmail)."""
+        pids = [i for i in self.ptree.selection() if i in self.profiles]
+        if not pids and hasattr(self, "etree"):
+            by_id = {r["id"]: r for r in self.email_data["history"]}
+            pids = [by_id[i]["profile_id"] for i in self.etree.selection() if i in by_id]
+        pids = list(dict.fromkeys(pids))
+        if not pids:
+            messagebox.showinfo("Chưa chọn", "Chọn profile (bảng profile) hoặc dòng lịch sử email cần điền OTP.",
+                                parent=self)
+            return
+        for pid in pids:
+            self._email_otp_web_for(pid)
+
+    def _email_otp_web_for(self, pid):
+        """Đọc OTP email Shopee từ hộp thư web đã đăng nhập của email đó (trong profile GPM Hotmail) rồi điền."""
+        pr = self.profiles.get(pid)
+        rec = self._email_record_of(pid)
+        name = (pr or {}).get("name") or (rec or {}).get("profile") or pid
+        if not rec:
+            self.log(f"{name}: chưa gắn email nào, bấm 'Gắn email' trước.")
+            return
+        if not pr or not pr.get("port") or pr.get("state") == "Đã đóng":
+            self.log(f"{name}: profile chưa mở trong bảng (bấm '↻ Nạp profile đang mở').")
+            return
+        email, port = rec["email"], pr["port"]
+        acc = self.outlook_accounts.get(email) or next(
+            (a for e, a in self.outlook_accounts.items() if e.lower() == email.lower()), None)
+        if not acc or not acc.get("web_ctx") or not acc.get("web_port"):
+            self.log(f"{name}: email {email} chưa đăng nhập web trong profile Hotmail "
+                     f"(mở tab Outlook → '🌐 Đăng nhập web' trước).", "error")
+            rec.update(status="Chưa đăng nhập web email này")
+            self._render_history(rec)
+            self._set_profile(pid, state="Chưa đăng nhập web email này")
+            return
+        web_port, web_ctx = acc["web_port"], acc["web_ctx"]
+        used = [c for r in self.email_data["history"] if r.get("email", "").lower() == email.lower()
+                for c in str(r.get("otp_used", "")).split(",") if c]
+        info = {"rec": rec, "port": port, "name": name, "email": email}
+        rec.update(status="Đang đọc OTP Shopee trong hộp thư web…")
+        self._render_history(rec)
+        self._set_profile(pid, state="🌐 Đọc OTP Shopee (mail web)…")
+
+        def notify(text):
+            self.events.put(("call", lambda _r: self._set_profile(pid, state=text), None))
+
+        def work():
+            return hotmail_web.read_shopee_web_otp(web_port, web_ctx, exclude=used,
+                                                   timeout=self.EMAIL_OTP_WAIT, notify=notify)
+
+        def done(outcome):
+            code, error = outcome
+            if code:
+                self._fill_email_otp(pid, info, code)
+            else:
+                self._email_otp_failed(pid, info, error or "Không đọc được mã OTP Shopee")
+        self.run_bg(work, done, f"OTP email web {name}")
 
     EMAIL_OTP_WAIT = 180          # giây chờ thư OTP cho mỗi profile
 
@@ -2220,7 +2595,8 @@ class OtpWindow(tk.Toplevel):
         menu.add_command(label=self._status("✅ Next + mật khẩu + Sign Up"), command=self.on_finish_selected)
         menu.add_separator()
         menu.add_command(label=self._status("📧 Gắn email (lấy username)"), command=self.on_add_email_selected)
-        menu.add_command(label=self._status("🔑 Điền OTP email (đọc từ Outlook)"), command=self.on_email_otp_selected)
+        menu.add_command(label=self._status("🔑 Điền OTP email (Outlook)"), command=self.on_email_otp_selected)
+        menu.add_command(label=self._status("🌐 Điền OTP email (mail web)"), command=self.on_email_otp_web_selected)
         menu.add_separator()
         groups = tk.Menu(menu, tearoff=0)
         for name in self.groups:
