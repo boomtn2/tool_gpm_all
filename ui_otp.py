@@ -1079,26 +1079,40 @@ class OtpWindow(tk.Toplevel):
                                 parent=self)
             return
         self.web_change_btn.configure(state="disabled")
-        self.log(f"Web Hotmail: đổi mật khẩu {len(emails)} tài khoản.")
 
         def ui(fn):
             self.events.put(("call", lambda _r: fn(), None))
 
+        try:
+            parallel = min(12, max(1, int(self.web_parallel_var.get())))
+        except (tk.TclError, ValueError):
+            parallel = 4
+
+        def change_one(email):
+            acc = self.outlook_accounts.get(email)
+            if not acc:
+                return False
+            set_ = lambda t, e=email: ui(lambda: self._outlook_web_set(e, t))
+            try:
+                return self._web_change_one(email, acc, newpw, ui, set_)
+            except Exception as error:                   # noqa: BLE001
+                msg = str(error).splitlines()[0][:150] if str(error) else error.__class__.__name__
+                ui(lambda e=email, m=msg: (self._outlook_web_set(e, "❌ MK: " + m),
+                                           self.log(f"Đổi MK {e}: {m}", "error")))
+                return False
+
         def work():
-            ok = 0
-            for email in emails:
-                acc = self.outlook_accounts.get(email)
-                if not acc:
-                    continue
-                set_ = lambda t, e=email: ui(lambda: self._outlook_web_set(e, t))
-                ok += self._web_change_one(email, acc, newpw, ui, set_)
-            return ok, len(emails)
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=parallel) as pool:
+                results = list(pool.map(change_one, emails))
+            return sum(1 for r in results if r), len(emails)
 
         def done(result):
             self.web_change_btn.configure(state="normal")
             if isinstance(result, tuple):
                 self.log(f"Web Hotmail: đổi mật khẩu xong, {result[0]}/{result[1]} tài khoản.")
             self.bell()
+        self.log(f"Web Hotmail: đổi mật khẩu {len(emails)} tài khoản, {parallel} cái cùng lúc.")
         self.run_bg(work, done, "Đổi mật khẩu web")
 
     def on_web_login(self):
@@ -1218,28 +1232,54 @@ class OtpWindow(tk.Toplevel):
         self.outlook_summary = f"{done}/{len(self.outlook_accounts)} tài khoản đã đăng nhập"
 
     def on_outlook_add(self):
-        try:
-            accounts = outlook_login.parse_accounts(self.outlook_text.get("1.0", "end"))
-        except ValueError as error:
-            messagebox.showwarning("Sai định dạng", str(error), parent=self)
-            return
-        if not accounts:
+        """Thêm vào bảng tối đa 'số browser chạy cùng lúc' tài khoản MỚI; các dòng chưa thêm
+        vẫn nằm lại ở ô nhập để thêm mẻ sau."""
+        raw = self.outlook_text.get("1.0", "end")
+        if not raw.strip():
             messagebox.showinfo("Trống", "Dán danh sách tài khoản vào ô trước.", parent=self)
             return
+        try:
+            limit = min(12, max(1, int(self.web_parallel_var.get())))
+        except (tk.TclError, ValueError):
+            limit = 4
         added = 0
-        for email, password, verify in accounts:
+        remaining = []
+        error = None
+        for line in raw.splitlines():
+            if not line.strip():
+                continue                                 # bỏ dòng trống
+            if added >= limit:
+                remaining.append(line)                   # đã đủ mẻ, để lại ô nhập
+                continue
+            try:
+                accs = outlook_login.parse_accounts(line)
+            except ValueError as e:
+                error = error or str(e)
+                remaining.append(line)                   # dòng sai định dạng: giữ lại
+                continue
+            if not accs:
+                continue
+            email, password, verify = accs[0]
             old = self.outlook_accounts.get(email)
-            if old and old.get("ok"):
+            if old:                                      # đã có trong bảng: cập nhật, không tính mẻ
                 if verify:
                     old["verify"] = verify
+                if password and not old.get("ok"):
+                    old["password"] = password
                 continue
             self.outlook_accounts[email] = {"password": password, "verify": verify,
                                             "state": "Chờ đăng nhập", "ok": False}
             self._outlook_set(email, "Chờ đăng nhập")
             added += 1
-        self.outlook_text.delete("1.0", "end")      # không để mật khẩu nằm lại trên màn hình
-        self.log(f"Outlook: thêm {added} tài khoản vào bảng. "
-                 f"Dùng '📦 Chuyển vào kho gắn email' nếu muốn gắn các mail này cho Shopee.")
+        self.outlook_text.delete("1.0", "end")
+        if remaining:
+            self.outlook_text.insert("1.0", "\n".join(remaining) + "\n")
+        left = sum(1 for l in remaining if l.strip())
+        self.log(f"Outlook: thêm {added} tài khoản vào bảng (tối đa {limit} theo số browser). "
+                 + (f"Còn {left} dòng ở ô nhập." if left else "") )
+        if error:
+            messagebox.showwarning("Có dòng sai định dạng",
+                                   f"{error}\n(các dòng sai được giữ lại ở ô nhập)", parent=self)
 
     def on_outlook_to_pool(self):
         """Đưa các email đang chọn (hoặc tất cả) ở bảng Outlook vào kho gắn email Shopee."""

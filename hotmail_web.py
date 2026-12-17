@@ -777,10 +777,10 @@ def change_password(port, context_id, email, old_password, new_password, verify_
         if mb_target is not None:
             return
         note("Mở sellallmail (tab cùng cửa sổ)…")
-        mb_target = open_mailbox_tab(port, anchor_target, verify_email)
+        mb_target = _in_thread(open_mailbox_tab, port, anchor_target, verify_email)
         for _ in range(6):
             time.sleep(3)
-            baseline = _mailbox_newest_code(port, mb_target)
+            baseline = _in_thread(_mailbox_newest_code, port, mb_target)
             if baseline:
                 break
 
@@ -843,8 +843,8 @@ def change_password(port, context_id, email, old_password, new_password, verify_
                         continue
                     ensure_mailbox(tab)
                     note("Đọc mã OTP từ sellallmail…")
-                    code = wait_fresh_code(port, mb_target, baseline,
-                                           min(deadline, time.monotonic() + 100), note)
+                    code = _in_thread(wait_fresh_code, port, mb_target, baseline,
+                                      min(deadline, time.monotonic() + 100), note)
                     if code:
                         note(f"Điền mã {code}…")
                         try:
