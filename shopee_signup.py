@@ -9,6 +9,8 @@ Có 2 luồng vào trang đăng ký:
 Sau đó điền số điện thoại / mã OTP. Mọi captcha do người dùng tự giải trong trình duyệt.
 """
 
+import os
+import random
 import re
 import time
 from urllib.parse import urlparse
@@ -39,6 +41,32 @@ OTP_INPUTS = (
     "input[maxlength='6']",
     "input[maxlength='1']",
 )
+
+# ── Giảm tốc độ (chống bị Shopee chặn traffic / gắn cờ bot) ──────────────────
+# Mọi thao tác nghỉ ngẫu nhiên giống người thật, nhân theo PACE.
+# Chỉnh qua biến môi trường SHOPEE_PACE (1.0 = bình thường, 2.0 = chậm gấp đôi).
+try:
+    PACE = max(0.3, float(os.getenv("SHOPEE_PACE", "1.8")))
+except (TypeError, ValueError):
+    PACE = 1.8
+
+
+def human_pause(lo=0.6, hi=1.4):
+    """Nghỉ một khoảng ngẫu nhiên (giây) đã nhân theo PACE, giống người đang đọc/di chuột."""
+    time.sleep(random.uniform(lo, hi) * PACE)
+
+
+def human_type(box, text, base_ms=130):
+    """Gõ từng ký tự với độ trễ ngẫu nhiên (ms) giống người thật, nhân theo PACE.
+
+    Thỉnh thoảng dừng lâu hơn một chút như người vừa gõ vừa nghĩ.
+    Ô phải đang được focus sẵn (nơi gọi đã click)."""
+    for i, ch in enumerate(text):
+        box.type(ch, delay=0)
+        pause = random.uniform(base_ms * 0.5, base_ms * 1.5) / 1000.0
+        if i and random.random() < 0.12:       # đôi lúc ngập ngừng
+            pause += random.uniform(0.25, 0.6)
+        time.sleep(pause * PACE)
 
 
 def create_profile(name, group_id=None, raw_proxy=""):
@@ -115,10 +143,11 @@ def google_search(port, query=DEFAULT_QUERY, notify=_noop):
             _accept_google_consent(page)
             box = page.locator(SEARCH_BOX).first
             box.wait_for(state="visible", timeout=30_000)
+            human_pause(0.5, 1.2)              # nhìn trang một nhịp trước khi gõ
             box.click()
             box.fill("")
-            box.type(query, delay=110)
-            time.sleep(0.4)
+            human_type(box, query)
+            human_pause(0.4, 1.0)
             box.press("Enter")
             notify("🔎 Đang chờ kết quả tìm kiếm…")
             deadline = time.monotonic() + CAPTCHA_WAIT
@@ -209,7 +238,7 @@ def open_shopee_result(port, notify=_noop, timeout=60, site=DEFAULT_SITE):
             target = page.locator("a[data-shopee-pick='1']").first
             notify("🛒 Đang mở Shopee từ kết quả Google…")
             target.scroll_into_view_if_needed()
-            time.sleep(0.5)
+            human_pause(0.8, 1.8)              # dừng như người đọc kết quả rồi mới bấm
             target.click()
             deadline = time.monotonic() + timeout
             while time.monotonic() < deadline:
@@ -218,6 +247,7 @@ def open_shopee_result(port, notify=_noop, timeout=60, site=DEFAULT_SITE):
                     shop = pages[-1]
                     shop.bring_to_front()
                     shop.wait_for_load_state("domcontentloaded", timeout=60_000)
+                    human_pause(1.2, 2.5)      # để trang ổn định, không thao tác tức thì
                     _choose_english(shop, timeout=5)
                     notify("🛒 Đã vào Shopee")
                     return True
@@ -275,9 +305,10 @@ def click_signup(port, notify=_noop, timeout=CAPTCHA_WAIT):
                     link = page.locator(SIGNUP_LINK)
                     visible = [l for l in link.all() if l.is_visible()]
                     if visible:
+                        human_pause(0.8, 1.8)  # dừng trước khi bấm Sign Up
                         visible[0].click()
                         clicked = True
-                        time.sleep(2)
+                        time.sleep(2 * PACE)
                         continue
                 time.sleep(1)
                 if clicked and SIGNUP_PATH not in page.url:
@@ -405,9 +436,10 @@ def fill_phone(port, phone_local, click_next=False, timeout=30):
             _choose_english(page, timeout=3)
             box = page.locator(PHONE_INPUT).first
             box.wait_for(state="visible", timeout=timeout * 1000)
+            human_pause(0.5, 1.2)
             box.click()
             box.fill("")
-            box.type(phone_local, delay=90)
+            human_type(box, phone_local, base_ms=150)
             if click_next:
                 button = page.locator(NEXT_BUTTON).first
                 deadline = time.monotonic() + 10
@@ -415,6 +447,7 @@ def fill_phone(port, phone_local, click_next=False, timeout=30):
                     time.sleep(0.3)
                 if button.is_disabled():
                     raise GPMError("Nút NEXT vẫn bị khoá sau khi điền số, kiểm tra lại số điện thoại.")
+                human_pause(0.6, 1.4)          # dừng trước khi bấm NEXT
                 button.click()
     except api.TimeoutError as error:
         raise GPMError("Không thấy ô nhập số điện thoại trên trang đăng ký Shopee.") from error
@@ -485,7 +518,7 @@ def _type_password(page, box, password, notify, tries=3):
     for _ in range(tries):
         box.click()
         box.fill("")
-        box.type(password, delay=110)
+        human_type(box, password, base_ms=140)
         stable_since, last = None, None
         until = time.monotonic() + 6
         while time.monotonic() < until:
@@ -605,9 +638,10 @@ def add_email(port, email, notify=_noop, site=DEFAULT_SITE, timeout=120):
                 raise GPMError("Không thấy ô 'New Email Address' trên trang đang mở "
                                "(mở trang Add Email trong profile trước, hoặc tài khoản đã có email).")
             notify(f"Username: {result['username'] or '?'}; đang điền email…")
+            human_pause(0.5, 1.2)
             box.click()
             box.fill("")
-            box.type(email, delay=60)
+            human_type(box, email, base_ms=90)
             form = page.locator("form").filter(has=page.locator(EMAIL_INPUT))
             button = form.locator("button", has_text=re.compile(r"^\s*Next\s*$", re.I)).first
             until = time.monotonic() + 10
@@ -663,10 +697,11 @@ def fill_email_otp(port, code, notify=_noop, timeout=30):
             if not boxes:
                 raise GPMError("Không thấy ô nhập mã OTP email trên trang Shopee (đã sang bước khác?).")
             box = boxes[0]
+            human_pause(0.5, 1.2)
             for _ in range(3):
                 box.click()
                 box.fill("")
-                box.type(code, delay=120)
+                human_type(box, code, base_ms=160)
                 until = time.monotonic() + 4
                 while time.monotonic() < until and box.input_value() != code:
                     time.sleep(0.2)
@@ -710,11 +745,14 @@ def fill_otp(port, code, timeout=60):
                     boxes = [b for b in page.locator(selector).all() if b.is_visible() and b.is_enabled()]
                     if not boxes:
                         continue
+                    human_pause(0.5, 1.2)
                     boxes[0].click()
                     if len(boxes) == 1:
                         boxes[0].fill("")
-                    # Ô OTP tách từng ký tự sẽ tự nhảy ô khi gõ.
-                    page.keyboard.type(code, delay=120)
+                    # Ô OTP tách từng ký tự sẽ tự nhảy ô khi gõ. Gõ từng số có nhiễu như người thật.
+                    for ch in code:
+                        page.keyboard.type(ch, delay=0)
+                        time.sleep(random.uniform(0.09, 0.22) * PACE)
                     return True
                 time.sleep(1)
     except api.Error as error:

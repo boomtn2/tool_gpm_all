@@ -15,3 +15,10 @@ build/
 shopee_tool_settings.json
 cache.json
 shopee_email_history.json
+
+# Tool phụ: cài đặt + engine/model tải về (không commit)
+tts_settings.json
+tiktok_settings.json
+piper_settings.json
+piper_engine/
+piper_models/
